@@ -195,7 +195,7 @@ std::array<Option, kNbOptions>& Option::All() {
         bool gba_lcd_filter = true;
 #ifndef NO_LINK
         bool link_auto = false;
-        bool link_hacks = true;
+        bool link_hacks = false;
         bool link_proto = false;
 #endif
         wxString gba_rom_dir;

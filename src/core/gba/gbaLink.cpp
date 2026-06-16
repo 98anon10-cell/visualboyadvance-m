@@ -27,6 +27,7 @@
 #include <string>
 
 #include "../../../third_party/sfml/include/SFML/Network.hpp"
+#include "../../../third_party/sfml/include/SFML/System/Clock.hpp"
 
 #include <libintl.h>
 #define _(x) gettext(x)
@@ -458,6 +459,40 @@ static uint16_t cable_data[4];
 static uint8_t cable_gb_data[5];
 static CableServer ls;
 static CableClient lc;
+
+static sf::Time CableSocketTimeout()
+{
+    return sf::milliseconds(linktimeout > 50 ? linktimeout : 50);
+}
+
+static bool SocketReceiveExact(sf::TcpSocket& socket, sf::SocketSelector& selector, char* buffer, size_t bytes)
+{
+    size_t received = 0;
+    sf::Clock clock;
+
+    while (received < bytes) {
+        const int remaining_ms = CableSocketTimeout().asMilliseconds() - clock.getElapsedTime().asMilliseconds();
+        if (remaining_ms <= 0) {
+            return false;
+        }
+
+        selector.clear();
+        selector.add(socket);
+        if (!selector.wait(sf::milliseconds(remaining_ms))) {
+            return false;
+        }
+
+        size_t count = 0;
+        const sf::Socket::Status status = socket.receive(buffer + received, bytes - received, count);
+        if (status == sf::Socket::Status::Disconnected || status == sf::Socket::Status::Error) {
+            return false;
+        }
+
+        received += count;
+    }
+
+    return true;
+}
 
 // time to end of single GBA's transfer, in 16.78 MHz clock ticks
 // first index is GBA #
@@ -903,25 +938,22 @@ void CableServer::Send(void)
 // Receive data from all slaves to master
 void CableServer::Recv(void)
 {
-    int numbytes;
     if (lanlink.type == 0) { // TCP
-        fdset.clear();
-
-        for (int i = 0; i < lanlink.numslaves; i++)
-            fdset.add(tcpsocket[i + 1]);
-
-        if (fdset.wait(sf::milliseconds(50)) == 0) {
-            return;
-        }
-
         for (int i = 0; i < lanlink.numslaves; i++) {
-            numbytes = 0;
-            inbuffer[0] = 1;
-            while (numbytes < inbuffer[0]) {
-                size_t nr;
-                (void)tcpsocket[i + 1].receive(inbuffer + numbytes, inbuffer[0] - numbytes, nr);
-                numbytes += (int)nr;
+            if (!SocketReceiveExact(tcpsocket[i + 1], fdset, inbuffer, 1)) {
+                systemScreenMessage(_("Link cable timed out."));
+                CloseLink();
+                return;
             }
+
+            const uint8_t packet_size = static_cast<uint8_t>(inbuffer[0]);
+            if (packet_size < 4 || packet_size > 12
+                || !SocketReceiveExact(tcpsocket[i + 1], fdset, inbuffer + 1, packet_size - 1)) {
+                systemScreenMessage(_("Invalid link cable packet."));
+                CloseLink();
+                return;
+            }
+
             if (inbuffer[1] == -32) {
                 char message[30];
                 snprintf(message, sizeof(message), _("Player %d disconnected."), i + 2);
@@ -1017,31 +1049,42 @@ CableClient::CableClient(void)
 
 void CableClient::CheckConn(void)
 {
-    size_t nr;
-    (void)lanlink.tcpsocket.receive(inbuffer, 1, nr);
-    numbytes = (int)nr;
-    if (numbytes > 0) {
-        while (numbytes < inbuffer[0]) {
-            (void)lanlink.tcpsocket.receive(inbuffer + numbytes, inbuffer[0] - numbytes, nr);
-            numbytes += (int)nr;
-        }
-        if (inbuffer[1] == -32) {
-            outbuffer[0] = 4;
-            (void)lanlink.tcpsocket.send(outbuffer, 4);
-            systemScreenMessage(_("Server disconnected."));
-            CloseLink();
-            return;
-        }
-        transferring = true;
-        transfer_start_time_from_master = 0;
-        cable_data[0] = READ16LE(&uint16_tinbuffer[1]);
-        tspeed = inbuffer[1] & 3;
-        for (int i = 1, bytes = 4; i <= lanlink.numslaves; i++)
-            if (i != linkid) {
-                cable_data[i] = READ16LE(&uint16_tinbuffer[bytes]);
-                bytes++;
-            }
+    fdset.clear();
+    fdset.add(lanlink.tcpsocket);
+    if (!fdset.wait(sf::milliseconds(0))) {
+        return;
     }
+
+    if (!SocketReceiveExact(lanlink.tcpsocket, fdset, inbuffer, 1)) {
+        systemScreenMessage(_("Link cable timed out."));
+        CloseLink();
+        return;
+    }
+
+    const uint8_t packet_size = static_cast<uint8_t>(inbuffer[0]);
+    if (packet_size < 4 || packet_size > 12
+        || !SocketReceiveExact(lanlink.tcpsocket, fdset, inbuffer + 1, packet_size - 1)) {
+        systemScreenMessage(_("Invalid link cable packet."));
+        CloseLink();
+        return;
+    }
+
+    if (inbuffer[1] == -32) {
+        outbuffer[0] = 4;
+        (void)lanlink.tcpsocket.send(outbuffer, 4);
+        systemScreenMessage(_("Server disconnected."));
+        CloseLink();
+        return;
+    }
+    transferring = true;
+    transfer_start_time_from_master = 0;
+    cable_data[0] = READ16LE(&uint16_tinbuffer[1]);
+    tspeed = inbuffer[1] & 3;
+    for (int i = 1, bytes = 4; i <= lanlink.numslaves; i++)
+        if (i != linkid) {
+            cable_data[i] = READ16LE(&uint16_tinbuffer[bytes]);
+            bytes++;
+        }
     return;
 }
 
@@ -1090,21 +1133,22 @@ void CableClient::SendGB()
 
 void CableClient::Recv(void)
 {
-    fdset.clear();
-    // old code used socket # instead of mask again
-    fdset.add(lanlink.tcpsocket);
-    // old code stripped off ms again
-    if (fdset.wait(sf::milliseconds(50)) == 0) {
+    if (!SocketReceiveExact(lanlink.tcpsocket, fdset, inbuffer, 1)) {
         transferring = false;
+        systemScreenMessage(_("Link cable timed out."));
+        CloseLink();
         return;
     }
-    numbytes = 0;
-    inbuffer[0] = 1;
-    size_t nr;
-    while (numbytes < inbuffer[0]) {
-        (void)lanlink.tcpsocket.receive(inbuffer + numbytes, inbuffer[0] - numbytes, nr);
-        numbytes += (int)nr;
+
+    const uint8_t packet_size = static_cast<uint8_t>(inbuffer[0]);
+    if (packet_size < 4 || packet_size > 12
+        || !SocketReceiveExact(lanlink.tcpsocket, fdset, inbuffer + 1, packet_size - 1)) {
+        transferring = false;
+        systemScreenMessage(_("Invalid link cable packet."));
+        CloseLink();
+        return;
     }
+
     if (inbuffer[1] == -32) {
         outbuffer[0] = 4;
         (void)lanlink.tcpsocket.send(outbuffer, 4);
