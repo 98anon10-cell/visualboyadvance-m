@@ -176,6 +176,20 @@ std::array<Option, kNbOptions>& Option::All() {
 #endif
 
         ColorCorrectionProfile color_correction_profile = ColorCorrectionProfile::kSRGB;
+        // When true (default), the profile auto-follows output: sRGB for SDR,
+        // Rec2020 for HDR. Cleared once the user picks a profile explicitly.
+        bool color_correction_auto = true;
+
+        // On by default: takes effect only where the display/renderer supports
+        // it (gated by DrawingPanelBase::SupportsHdr()); otherwise it stays on
+        // but inert and the display dialog shows a "no effect" warning.
+        bool hdr = true;
+        uint32_t hdr_reference_white = 220;
+        uint32_t hdr_peak_brightness = 800;
+        uint32_t hdr_highlight_knee = 50;
+        // 10-bit "deep color" SDR for OpenGL on X11 (banding reduction). On by
+        // default; reset to off at startup when the X11 visual is unavailable.
+        bool deep_color = true;
 
         double video_scale = 3;
         bool retain_aspect = true;
@@ -301,6 +315,12 @@ std::array<Option, kNbOptions>& Option::All() {
         Option(OptionID::kDispStretch, &g_owned_opts.retain_aspect),
         Option(OptionID::kSDLRenderer, &g_owned_opts.sdlrenderer),
         Option(OptionID::kDispColorCorrectionProfile, &g_owned_opts.color_correction_profile),
+        Option(OptionID::kDispColorCorrectionAuto, &g_owned_opts.color_correction_auto),
+        Option(OptionID::kDispHDR, &g_owned_opts.hdr),
+        Option(OptionID::kDispHDRReferenceWhite, &g_owned_opts.hdr_reference_white, 80, 400),
+        Option(OptionID::kDispHDRPeakBrightness, &g_owned_opts.hdr_peak_brightness, 100, 10000),
+        Option(OptionID::kDispHDRHighlightKnee, &g_owned_opts.hdr_highlight_knee, 0, 100),
+        Option(OptionID::kDispDeepColor, &g_owned_opts.deep_color),
 
         /// GB
         Option(OptionID::kGBBiosFile, &g_owned_opts.gb_bios),
@@ -450,6 +470,17 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
     OptionData{"Display/Stretch", "RetainAspect", _("Retain aspect ratio when resizing")},
     OptionData{"Display/SDLRenderer", "", _("SDL renderer")},
     OptionData{"Display/ColorCorrectionProfile", "", _("Color correction profile")},
+    OptionData{"Display/ColorCorrectionAuto", "",
+               _("Auto-select color correction profile (sRGB for SDR, Rec2020 for HDR)")},
+    OptionData{"Display/HDR", "", _("Output HDR on supported displays and renderers")},
+    OptionData{"Display/HDRReferenceWhite", "",
+               _("HDR diffuse (paper) white luminance, in nits")},
+    OptionData{"Display/HDRPeakBrightness", "",
+               _("HDR peak/highlight luminance, in nits")},
+    OptionData{"Display/HDRHighlightKnee", "",
+               _("Input level percentage above which HDR highlights ramp to peak")},
+    OptionData{"Display/DeepColor", "",
+               _("Use a 10-bit deep color SDR visual for OpenGL (X11; reduces banding)")},
 
     /// GB
     OptionData{"GB/BiosFile", "", _("BIOS file to use for Game Boy, if enabled")},

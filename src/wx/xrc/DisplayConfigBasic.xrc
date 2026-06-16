@@ -94,6 +94,51 @@
           <orient>wxVERTICAL</orient>
           <object class="sizeritem">
             <object class="wxStaticText">
+              <label>HDR</label>
+              <font><weight>bold</weight></font>
+            </object>
+          </object>
+          <object class="sizeritem">
+            <flag>wxTOP</flag>
+            <border>5</border>
+            <object class="wxCheckBox" name="HDR">
+              <label>Output HDR (Wayland, Vulkan, D3D12, macOS)</label>
+            </object>
+          </object>
+          <object class="sizeritem">
+            <flag>wxTOP</flag>
+            <border>5</border>
+            <object class="wxStaticText" name="HDRNoEffectWarning">
+              <label>HDR is not available: this display or renderer is not HDR capable.</label>
+              <hidden>1</hidden>
+              <fg>#c00000</fg>
+            </object>
+          </object>
+          <object class="sizeritem">
+            <flag>wxTOP</flag>
+            <border>5</border>
+            <object class="wxCheckBox" name="DeepColor">
+              <label>10-bit deep color (OpenGL only, reduces banding)</label>
+            </object>
+          </object>
+          <object class="sizeritem">
+            <flag>wxTOP</flag>
+            <border>5</border>
+            <object class="wxStaticText" name="DeepColorNoEffectWarning">
+              <label>10-bit deep color is not available: no 10-bit OpenGL visual on this display.</label>
+              <hidden>1</hidden>
+              <fg>#c00000</fg>
+            </object>
+          </object>
+        </object>
+      </object>
+      <object class="sizeritem">
+        <flag>wxALL</flag>
+        <border>5</border>
+        <object class="wxBoxSizer">
+          <orient>wxVERTICAL</orient>
+          <object class="sizeritem">
+            <object class="wxStaticText">
               <label>Filters</label>
               <font><weight>bold</weight></font>
             </object>

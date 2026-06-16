@@ -40,6 +40,8 @@ set(VBAM_WX_COMMON
     extra-translations.cpp
     gfxviewers.cpp
     guiinit.cpp
+    hdr.cpp
+    hdr.h
     ioregs.h
     opts.cpp
     opts.h
@@ -636,6 +638,42 @@ if(NOT WIN32 AND NOT APPLE)
     find_library(WAYLAND_LIBRARY wayland-client)
     if(WAYLAND_LIBRARY AND NOT COMPILE_ONLY)
         target_link_libraries(visualboyadvance-m ${WAYLAND_LIBRARY})
+    endif()
+
+    # Generate client glue for the staging color-management-v1 protocol. This is
+    # how we drive HDR (BT.2020 PQ) on Wayland for the OpenGL/EGL renderer, since
+    # Mesa does not expose EGL_EXT_gl_colorspace_bt2020_pq -- we tag the surface
+    # via the compositor's wp_color_manager_v1 instead. Optional: when any piece
+    # is missing the C++ code falls back (HDR routes to another renderer).
+    if(EGL_LIBRARY AND WAYLAND_LIBRARY)
+        find_program(WAYLAND_SCANNER wayland-scanner)
+
+        pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+
+        set(_cm_xml
+            "${WAYLAND_PROTOCOLS_DIR}/staging/color-management/color-management-v1.xml")
+
+        if(WAYLAND_SCANNER AND WAYLAND_PROTOCOLS_DIR AND EXISTS "${_cm_xml}")
+            set(_cm_hdr "${CMAKE_CURRENT_BINARY_DIR}/color-management-v1-client-protocol.h")
+            set(_cm_src "${CMAKE_CURRENT_BINARY_DIR}/color-management-v1-protocol.c")
+
+            add_custom_command(
+                OUTPUT  "${_cm_hdr}"
+                COMMAND "${WAYLAND_SCANNER}" client-header "${_cm_xml}" "${_cm_hdr}"
+                DEPENDS "${_cm_xml}"
+                VERBATIM)
+            add_custom_command(
+                OUTPUT  "${_cm_src}"
+                COMMAND "${WAYLAND_SCANNER}" private-code "${_cm_xml}" "${_cm_src}"
+                DEPENDS "${_cm_xml}"
+                VERBATIM)
+
+            target_sources(visualboyadvance-m PRIVATE "${_cm_src}" "${_cm_hdr}")
+            target_include_directories(visualboyadvance-m PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(visualboyadvance-m PRIVATE HAVE_WAYLAND_COLOR_PROTOCOL)
+        else()
+            message(STATUS "Wayland color-management protocol unavailable; OpenGL HDR on Wayland disabled")
+        endif()
     endif()
 endif()
 

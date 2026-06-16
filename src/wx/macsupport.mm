@@ -11,6 +11,15 @@
 #include "wx/config/option.h"
 #include "wx/wxvbam.h"
 
+// True if any screen reports extended dynamic range headroom (EDR / HDR).
+bool VbamProbeMacosHdr() {
+    for (NSScreen* screen in [NSScreen screens]) {
+        if (screen.maximumExtendedDynamicRangeColorComponentValue > 1.0)
+            return true;
+    }
+    return false;
+}
+
 #ifndef NO_METAL
 bool is_macosx_1013_or_newer()
 {
@@ -122,7 +131,28 @@ void MetalDrawingPanel::CreateMetalView()
                                                                  blue:0.0f
                                                                 alpha:0.0f].CGColor;
     metalView.device = MTLCreateSystemDefaultDevice();
-    metalView.colorPixelFormat = MTLPixelFormatRGBA8Unorm;
+
+    // HDR / EDR: when requested and the screen has dynamic-range headroom, use a
+    // float back buffer in linear extended-sRGB so values above 1.0 map to the
+    // panel's extra brightness. The encoder produces matching scRGB fp16 data.
+    metal_is_hdr_ = false;
+    if (OPTION(kDispHDR)) {
+        NSScreen* screen = view.window.screen ?: [NSScreen mainScreen];
+        if (screen.maximumExtendedDynamicRangeColorComponentValue > 1.0)
+            metal_is_hdr_ = true;
+    }
+
+    metalView.colorPixelFormat =
+        metal_is_hdr_ ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+
+    if (metal_is_hdr_) {
+        CAMetalLayer* hdrLayer = (CAMetalLayer*)metalView.layer;
+        hdrLayer.wantsExtendedDynamicRangeContent = YES;
+        CGColorSpaceRef cs =
+            CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+        hdrLayer.colorspace = cs;
+        if (cs) CGColorSpaceRelease(cs);
+    }
 
     metalView.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
     metalView.layerContentsPlacement = NSViewLayerContentsPlacementCenter;
@@ -255,6 +285,10 @@ void MetalDrawingPanel::DrawingPanelInit()
     _conversion_buffer_size = 0;
 
     CreateMetalView();
+
+    // CreateMetalView() has decided metal_is_hdr_; fold the brightness settings
+    // into the encoder and activate the scRGB encoding if HDR is on.
+    UpdateHdrState();
 
     did_init = true;
 }
@@ -472,6 +506,23 @@ void MetalDrawingPanel::DrawArea()
                 [_texture release];
             }
             _texture = CreateTextureWithData(_conversion_buffer, (width * scale) * 4);
+        } else if (HdrActive() && metal_is_hdr_ && panel_color_depth_ == 32) {
+            // HDR: encode the corrected RGBA8 image to linear scRGB fp16
+            // (8 bytes/pixel) matching the RGBA16Float EDR layer.
+            int w = (int)(width * scale);
+            int h = (int)(height * scale);
+            size_t required_size = (size_t)w * h * 8;
+            if (_conversion_buffer_size < required_size) {
+                if (_conversion_buffer != NULL) free(_conversion_buffer);
+                _conversion_buffer = (uint32_t*)malloc(required_size);
+                _conversion_buffer_size = required_size;
+            }
+            hdr::EncodeScRGBFp16(todraw + srcPitch, srcPitch, w, h,
+                                 (uint16_t*)_conversion_buffer, w * 8);
+            if (_texture != nil) {
+                [_texture release];
+            }
+            _texture = CreateTextureWithData(_conversion_buffer, w * 8);
         } else {
             // Release old texture and create new one
             // 32bpp todraw has borders; skip 1 row of top border
@@ -537,6 +588,9 @@ void MetalDrawingPanel::DrawArea()
 Quartz2DDrawingPanel::Quartz2DDrawingPanel(wxWindow* parent, int _width, int _height)
     : BasicDrawingPanel(parent, _width, _height)
 {
+    // BasicDrawingPanel never runs DrawingPanelInit(), so set the HDR state up
+    // here (availability is already known from the startup probe).
+    UpdateHdrState();
 }
 
 void Quartz2DDrawingPanel::DrawImage([[maybe_unused]] wxWindowDC& dc, wxImage* im)
@@ -544,15 +598,40 @@ void Quartz2DDrawingPanel::DrawImage([[maybe_unused]] wxWindowDC& dc, wxImage* i
     NSView *view = (NSView *)GetWindow()->GetHandle();
     size_t w    = std::ceil(width  * scale);
     size_t h    = std::ceil(height * scale);
-    size_t size = w * h * 3;
 
-    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, im->GetData(), size, NULL);
+    const bool hdr = HdrActive() && panel_color_depth_ == 32;
 
-    CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceGenericRGB);
+    CGDataProviderRef provider = nullptr;
+    CGColorSpaceRef color_space = nullptr;
     CGImageRef image = nil;
 
-    image = CGImageCreate(w, h, 8, 24, w * 3, color_space, kCGBitmapByteOrderDefault,
-                          provider, NULL, true, kCGRenderingIntentDefault);
+    if (hdr) {
+        // Enable an EDR, float-backed layer for the view.
+        view.wantsLayer = YES;
+        view.layer.contentsFormat = kCAContentsFormatRGBA16Float;
+        if ([view.layer respondsToSelector:@selector(setWantsExtendedDynamicRangeContent:)])
+            [view.layer setValue:@YES forKey:@"wantsExtendedDynamicRangeContent"];
+
+        // Encode the corrected image to linear scRGB fp16 (RGBA halves).
+        int rowlen = (int)std::ceil((width + 1) * scale);  // 1px filter border
+        const uint8_t* tex_ptr = todraw + (size_t)rowlen * 4;
+        int bpp = 0;
+        const uint8_t* enc = EncodeHdr(tex_ptr, rowlen * 4, (int)w, (int)h, &bpp);
+
+        provider = CGDataProviderCreateWithData(NULL, enc, w * h * 8, NULL);
+        color_space = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+        const CGBitmapInfo info = kCGBitmapByteOrder16Little |
+                                  kCGBitmapFloatComponents |
+                                  (CGBitmapInfo)kCGImageAlphaLast;
+        image = CGImageCreate(w, h, 16, 64, w * 8, color_space, info,
+                              provider, NULL, false, kCGRenderingIntentDefault);
+    } else {
+        size_t size = w * h * 3;
+        provider = CGDataProviderCreateWithData(NULL, im->GetData(), size, NULL);
+        color_space = CGColorSpaceCreateWithName(kCGColorSpaceGenericRGB);
+        image = CGImageCreate(w, h, 8, 24, w * 3, color_space, kCGBitmapByteOrderDefault,
+                              provider, NULL, true, kCGRenderingIntentDefault);
+    }
 
     // draw the image
 #if MAC_OS_X_VERSION_MIN_REQUIRED >= 101000

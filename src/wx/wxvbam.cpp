@@ -246,17 +246,20 @@ int main(int argc, char** argv) {
     wxLog::SetLogLevel(wxLOG_Info);
 #endif  // DEBUG
 
-    // Launch under xwayland on Wayland if EGL is not available.
+    // Without the wx EGL GL canvas, OpenGL on Wayland would need GLX, which
+    // only works under XWayland. Rather than drag the whole process -- and
+    // Vulkan, which can present HDR natively -- onto XWayland, stay a native
+    // Wayland client. The OpenGL renderer is disabled on Wayland in this
+    // configuration (the display dialog hides it and panel creation falls back
+    // to Vulkan), so GLX is never needed.
 #if defined(__WXGTK3__) && !defined(HAVE_WAYLAND_EGL)
     wxString xdg_session_type = wxGetenv("XDG_SESSION_TYPE");
 #ifndef NO_WAYLAND
     wxString wayland_display  = wxGetenv("WAYLAND_DISPLAY");
 
     if (xdg_session_type == "wayland" || wayland_display.Contains("wayland")) {
-        gdk_set_allowed_backends("x11,*");
-
         if (wxGetenv("GDK_BACKEND") == NULL) {
-            wxSetEnv("GDK_BACKEND", "x11");
+            wxSetEnv("GDK_BACKEND", "wayland");
         }
     }
 #endif
@@ -763,10 +766,96 @@ bool wxvbamApp::OnInit() {
 
     wxvbam_locale->AddCatalog("wxvbam");
 
-    // wxGLCanvas segfaults under wayland before wx 3.2
+    // Probe the display/session for HDR (and X11 10-bit deep color) once, then
+    // bring the saved options in line with what is actually available.
+    hdr::DetectAvailability();
+
+    // HDR defaults on but is meaningful only where supported; force it off when
+    // the display/renderer cannot present it. (Where supported, the saved value
+    // -- on by default -- is respected.)
+    if (!hdr::HdrAvailable())
+        OPTION(kDispHDR) = false;
+
+    // 10-bit deep color is an X11/OpenGL-only feature; reset when unavailable.
+    if (!hdr::DeepColor10Available())
+        OPTION(kDispDeepColor) = false;
+
+    // With the color-correction profile in auto mode (user hasn't picked one),
+    // follow the now-finalized output: Rec2020 for HDR, sRGB for SDR.
+    if (OPTION(kDispColorCorrectionAuto))
+        OPTION(kDispColorCorrectionProfile) = OPTION(kDispHDR)
+            ? config::ColorCorrectionProfile::kRec2020
+            : config::ColorCorrectionProfile::kSRGB;
+
+    // On Windows/macOS, OpenGL has no HDR path. Only when HDR is both available
+    // and enabled do we steer an OpenGL setting to the native HDR backend (and
+    // hide OpenGL in the dialog). If HDR is unavailable or off, OpenGL stays.
+    // An explicit Vulkan choice is left untouched.
+#if defined(__WXMSW__)
+    if (hdr::HdrAvailable() && OPTION(kDispHDR) &&
+        OPTION(kDispRenderMethod) == config::RenderMethod::kOpenGL) {
+#if !defined(NO_D3D12)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kDirect3d12;
+#elif !defined(NO_VULKAN)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kVulkan;
+#endif
+    }
+#elif defined(__WXMAC__)
+    if (hdr::HdrAvailable() && OPTION(kDispHDR) &&
+        OPTION(kDispRenderMethod) == config::RenderMethod::kOpenGL) {
+#if !defined(NO_METAL)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kMetal;
+#elif !defined(NO_VULKAN)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kVulkan;
+#endif
+    }
+#endif
+
+    // The Simple software renderer cannot present HDR anywhere. When HDR is
+    // available and on, move a saved Simple choice to a native HDR backend so
+    // it isn't left active-but-inert. If no HDR backend is compiled in, leave
+    // it -- don't strand the user.
+    if (hdr::HdrAvailable() && OPTION(kDispHDR) &&
+        OPTION(kDispRenderMethod) == config::RenderMethod::kSimple) {
+#if defined(__WXMSW__) && !defined(NO_D3D12)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kDirect3d12;
+#elif defined(__WXMAC__) && !defined(NO_METAL)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kMetal;
+#elif !defined(NO_VULKAN)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kVulkan;
+#endif
+    }
+
+    // With SDL2 the SDL renderer cannot present HDR. When HDR is available and
+    // on, move a saved SDL choice to a native HDR backend so it isn't left as
+    // the active (but inert) renderer. If no HDR backend is compiled in, leave
+    // it -- don't strand the user.
+#ifndef ENABLE_SDL3
+    if (hdr::HdrAvailable() && OPTION(kDispHDR) &&
+        OPTION(kDispRenderMethod) == config::RenderMethod::kSDL) {
+#if defined(__WXMSW__) && !defined(NO_D3D12)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kDirect3d12;
+#elif defined(__WXMAC__) && !defined(NO_METAL)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kMetal;
+#elif !defined(NO_VULKAN)
+        OPTION(kDispRenderMethod) = config::RenderMethod::kVulkan;
+#endif
+    }
+#endif
+
+    // OpenGL can't run on a native Wayland client without the wx EGL canvas
+    // (it would need GLX). Redirect it to Vulkan, which presents natively and
+    // supports HDR; only fall back to the simple renderer if Vulkan is
+    // unavailable. Renderers the user explicitly chose that already work on
+    // Wayland (Vulkan, SDL, simple) are left untouched.
 #if defined(HAVE_WAYLAND_SUPPORT) && !defined(HAVE_WAYLAND_EGL)
-    if (UsingWayland()) {
+    if (UsingWayland() &&
+        OPTION(kDispRenderMethod) == config::RenderMethod::kOpenGL) {
+#ifndef NO_VULKAN
+        OPTION(kDispRenderMethod) = config::RenderMethod::kVulkan;
+#else
         OPTION(kDispRenderMethod) = config::RenderMethod::kSimple;
+#endif
     }
 #endif
 

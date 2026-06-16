@@ -57,6 +57,17 @@ class wxGLCanvasEGL;
 #  define WAYLAND_MOVE_SUBSURFACE_BACKPORT 1
 #endif
 
+//   HAVE_WAYLAND_HDR     := HAVE_WAYLAND_EGL AND HAVE_WAYLAND_COLOR_PROTOCOL
+//                          HDR (BT.2020 PQ) for the OpenGL/EGL renderer is
+//                          driven by tagging the EGL surface via the compositor
+//                          color-management protocol (wp_color_manager_v1).
+//                          HAVE_WAYLAND_COLOR_PROTOCOL is set by CMake when
+//                          wayland-scanner and the staging color-management XML
+//                          are available to generate the client glue.
+#if defined(HAVE_WAYLAND_EGL) && defined(HAVE_WAYLAND_COLOR_PROTOCOL)
+#  define HAVE_WAYLAND_HDR 1
+#endif
+
 // ----------------------------------------------------------------------------
 // Public interface.
 //
@@ -81,6 +92,32 @@ constexpr bool IsWayland() { return false; }
 void MoveWaylandSubsurface(wxGLCanvasEGL* win);
 #else
 inline void MoveWaylandSubsurface([[maybe_unused]] wxGLCanvas* win) {}
+#endif
+
+// ----------------------------------------------------------------------------
+// HDR (BT.2020 PQ) presentation via wp_color_manager_v1.
+//
+// As with the helpers above these are always callable and collapse to
+// compile-time no-ops (returning false) when HDR support isn't compiled in.
+//
+//   WaylandHdrPqSupported()       compositor advertises parametric BT.2020 +
+//                                 ST2084 PQ image descriptions.
+//   WaylandSetSurfaceHdrPq(...)   tag the canvas's EGL wl_surface as BT.2020 PQ,
+//                                 with optional reference-white / peak luminance
+//                                 hints in nits (<= 0 skips the hint).
+//   WaylandClearSurfaceColor(...) drop any tag previously set on the surface.
+// ----------------------------------------------------------------------------
+
+#ifdef HAVE_WAYLAND_HDR
+bool WaylandHdrPqSupported();
+bool WaylandSetSurfaceHdrPq(wxGLCanvasEGL* canvas, float ref_white_nits, float peak_nits);
+void WaylandClearSurfaceColor(wxGLCanvasEGL* canvas);
+#else
+constexpr bool WaylandHdrPqSupported() { return false; }
+inline bool WaylandSetSurfaceHdrPq([[maybe_unused]] wxGLCanvasEGL* canvas,
+                                   [[maybe_unused]] float ref_white_nits,
+                                   [[maybe_unused]] float peak_nits) { return false; }
+inline void WaylandClearSurfaceColor([[maybe_unused]] wxGLCanvasEGL* canvas) {}
 #endif
 
 #endif // VBAM_WX_WAYLAND_H_

@@ -21,6 +21,12 @@ enum class OptionID {
     kDispStretch,
     kSDLRenderer,
     kDispColorCorrectionProfile,
+    kDispColorCorrectionAuto,
+    kDispHDR,
+    kDispHDRReferenceWhite,
+    kDispHDRPeakBrightness,
+    kDispHDRHighlightKnee,
+    kDispDeepColor,
 
     /// GB
     kGBBiosFile,

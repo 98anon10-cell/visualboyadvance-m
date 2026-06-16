@@ -26,6 +26,7 @@
     // For Wayland EGL.
     #ifdef HAVE_EGL
         #include <EGL/egl.h>
+        #include <EGL/eglext.h>
     #endif
 #ifdef HAVE_XSS
     #include <X11/extensions/scrnsaver.h>
@@ -632,8 +633,11 @@ GameArea::GameArea()
                         config::OptionID::kDispFilterPlugin, config::OptionID::kDispRenderMethod,
                         config::OptionID::kDispIFB, config::OptionID::kDispStretch,
                         config::OptionID::kPrefVsync, config::OptionID::kSDLRenderer,
-                        config::OptionID::kBitDepth},
+                        config::OptionID::kBitDepth, config::OptionID::kDispHDR,
+                        config::OptionID::kDispDeepColor},
                        std::bind(&GameArea::ResetPanel, this)),
+      color_correction_auto_observer_(config::OptionID::kDispHDR,
+                                      std::bind(&GameArea::ApplyAutoColorCorrection, this)),
       scale_observer_(config::OptionID::kDispScale, std::bind(&GameArea::AdjustSize, this, true)),
       gb_border_observer_(config::OptionID::kPrefBorderOn,
                           std::bind(&GameArea::OnGBBorderChanged, this, std::placeholders::_1)),
@@ -643,7 +647,8 @@ GameArea::GameArea()
       gb_declick_observer_(
           config::OptionID::kSoundGBDeclicking,
           [&](config::Option* option) { gbSoundSetDeclicking(option->GetBool()); }),
-      lcd_filters_observer_({config::OptionID::kGBLCDFilter, config::OptionID::kGBADarken, config::OptionID::kGBLighten, config::OptionID::kDispColorCorrectionProfile, config::OptionID::kGBALCDFilter},
+      lcd_filters_observer_({config::OptionID::kGBLCDFilter, config::OptionID::kGBADarken, config::OptionID::kGBLighten, config::OptionID::kDispColorCorrectionProfile, config::OptionID::kGBALCDFilter,
+                             config::OptionID::kDispHDRReferenceWhite, config::OptionID::kDispHDRPeakBrightness, config::OptionID::kDispHDRHighlightKnee},
                             std::bind(&GameArea::UpdateLcdFilter, this)),
       audio_rate_observer_(config::OptionID::kSoundAudioRate,
                            std::bind(&GameArea::OnAudioRateChanged, this)),
@@ -1498,6 +1503,8 @@ void GameArea::AdjustSize(bool force)
 }
 
 void GameArea::ResetPanel() {
+    // The new panel's HDR success must be re-evaluated.
+    hdr_evaluated_ = false;
     if (panel) {
         // Pause emulation while panel is being reset to prevent crashes
         // from accessing invalid panel state during the transition.
@@ -1881,6 +1888,16 @@ void GameArea::OnIdle(wxIdleEvent& event)
 #endif
 #ifndef NO_OGL
             case config::RenderMethod::kOpenGL:
+#if !defined(HAVE_WAYLAND_EGL) && !defined(NO_VULKAN)
+                // OpenGL needs EGL/GLX, which a native Wayland client without
+                // the wx EGL canvas cannot provide. Fall back to Vulkan, which
+                // presents natively (and can do HDR).
+                if (IsWayland()) {
+                    panel = new VKDrawingPanel(this, basic_width, basic_height);
+                    wxLogInfo(_("OpenGL is unavailable on Wayland without EGL, using Vulkan"));
+                    break;
+                }
+#endif
                 panel = new GLDrawingPanel(this, basic_width, basic_height);
                 break;
 #endif
@@ -1984,6 +2001,25 @@ void GameArea::OnIdle(wxIdleEvent& event)
         // The next OnIdle will start emulation.
         event.RequestMore();
         return;
+    }
+
+    // Once the new panel is initialized, check whether it actually presents HDR
+    // (when HDR is requested). A renderer that fails is recorded and another is
+    // tried; if all fail, HDR reverts to SDR. This may change the render method
+    // or HDR option, scheduling another panel reset.
+    if (panel && !hdr_evaluated_ && panel->DrawingInitialized()) {
+        hdr_evaluated_ = true;
+        EvaluateHdrRenderer();
+        EvaluateDeepColorRenderer();
+        // Switching the render method fires the render observer, which resets
+        // the panel synchronously (panel == NULL). The recreation path below
+        // requires another idle tick, and the RequestMore() at the bottom of
+        // OnIdle only runs while a panel exists -- so request one here and let
+        // the next tick recreate the panel with the new renderer.
+        if (!panel) {
+            event.RequestMore();
+            return;
+        }
     }
 
     // Resume emulation if we paused for a panel reset and the panel is now ready
@@ -2316,6 +2352,13 @@ DrawingPanelBase::DrawingPanelBase(int _width, int _height)
         systemColorDepth = panel_color_depth_;  // Core needs this to output correct format
     }
 
+    // HDR output re-encodes the final RGBA8 image, so force a 32-bit source
+    // when it is enabled (unless an RPI plugin has locked us to 16-bit).
+    if (OPTION(kDispHDR) && !(rpi_ && rpi_bpp_ == 2)) {
+        panel_color_depth_ = 32;
+        systemColorDepth = 32;
+    }
+
     // Intialize color tables based on panel's color depth
     if (panel_color_depth_ == 24) {
 #if wxBYTE_ORDER == wxLITTLE_ENDIAN
@@ -2369,6 +2412,53 @@ DrawingPanel::DrawingPanel(wxWindow* parent, int _width, int _height)
 void DrawingPanelBase::DrawingPanelInit()
 {
     did_init = true;
+    UpdateHdrState();
+}
+
+void DrawingPanelBase::UpdateHdrState()
+{
+    hdr::Settings s;
+    s.enabled = OPTION(kDispHDR) && SupportsHdr();
+    s.sdr_reference_nits = static_cast<float>(OPTION(kDispHDRReferenceWhite));
+    s.peak_nits = static_cast<float>(OPTION(kDispHDRPeakBrightness));
+    s.highlight_knee = static_cast<float>(OPTION(kDispHDRHighlightKnee)) / 100.0f;
+    s.input_is_rec2020 =
+        OPTION(kDispColorCorrectionProfile) == config::ColorCorrectionProfile::kRec2020;
+    // scRGB consumers (macOS EDR, SDL3) use a relative model where SDR white is
+    // 1.0; the PQ path doesn't use this. Map our reference white to 1.0.
+    s.scrgb_white_nits = PreferredHdrEncoding() == hdr::Encoding::kScRGBFp16
+                             ? s.sdr_reference_nits : 80.0f;
+    s.scrgb_target_p3 = HdrScRgbUsesP3();
+    hdr::Configure(s);
+
+    hdr_encoding_ = s.enabled ? PreferredHdrEncoding() : hdr::Encoding::kNone;
+}
+
+const uint8_t* DrawingPanelBase::EncodeHdr(const uint8_t* src, int src_stride,
+                                           int row_pixels, int rows, int* out_bpp)
+{
+    const int bpp = hdr::BytesPerPixel(hdr_encoding_);
+    if (out_bpp)
+        *out_bpp = bpp;
+    if (bpp == 0 || row_pixels <= 0 || rows <= 0)
+        return src;
+
+    const int dst_stride = row_pixels * bpp;
+    hdr_buf_.resize(static_cast<size_t>(dst_stride) * rows);
+
+    switch (hdr_encoding_) {
+        case hdr::Encoding::kPQ10:
+            hdr::EncodePQ10(src, src_stride, row_pixels, rows,
+                            reinterpret_cast<uint32_t*>(hdr_buf_.data()), dst_stride);
+            break;
+        case hdr::Encoding::kScRGBFp16:
+            hdr::EncodeScRGBFp16(src, src_stride, row_pixels, rows,
+                                 reinterpret_cast<uint16_t*>(hdr_buf_.data()), dst_stride);
+            break;
+        case hdr::Encoding::kNone:
+            return src;
+    }
+    return hdr_buf_.data();
 }
 
 void DrawingPanelBase::PaintEv(wxPaintEvent& ev)
@@ -3779,9 +3869,25 @@ void SDLDrawingPanel::DrawingPanelInit()
         return;
     }
 
-    if (OPTION(kSDLRenderer) == wxString("default")) {
+    // When HDR is available and on, ask SDL for a linear scRGB output so it can
+    // present HDR; we then upload a float (scRGB fp16) texture. Otherwise create
+    // an ordinary SDR renderer.
+    const bool sdl_want_hdr = hdr::HdrAvailable() && OPTION(kDispHDR);
+    if (sdl_want_hdr) {
+        SDL_PropertiesID rprops = SDL_CreateProperties();
+        SDL_SetPointerProperty(rprops, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, sdlwindow);
+        if (OPTION(kSDLRenderer) != wxString("default"))
+            SDL_SetStringProperty(rprops, SDL_PROP_RENDERER_CREATE_NAME_STRING,
+                                  renderer_name.mb_str());
+        SDL_SetNumberProperty(rprops, SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
+                              SDL_COLORSPACE_SRGB_LINEAR);
+        renderer = SDL_CreateRendererWithProperties(rprops);
+        SDL_DestroyProperties(rprops);
+    }
+
+    if (renderer == NULL && OPTION(kSDLRenderer) == wxString("default")) {
         renderer = SDL_CreateRenderer(sdlwindow, NULL);
-    } else {
+    } else if (renderer == NULL) {
         renderer = SDL_CreateRenderer(sdlwindow, renderer_name.mb_str());
 
         if (renderer == NULL) {
@@ -3795,6 +3901,12 @@ void SDLDrawingPanel::DrawingPanelInit()
     if (renderer == NULL) {
         wxLogError(_("Failed to create SDL renderer"));
         return;
+    }
+
+    // Did we actually get an HDR-enabled renderer?
+    if (sdl_want_hdr) {
+        SDL_PropertiesID rp = SDL_GetRendererProperties(renderer);
+        sdl_hdr_ = SDL_GetBooleanProperty(rp, SDL_PROP_RENDERER_HDR_ENABLED_BOOLEAN, false);
     }
 
     // Set vsync
@@ -3855,12 +3967,33 @@ void SDLDrawingPanel::DrawingPanelInit()
     renderername = OPTION(kSDLRenderer);
 #endif
 
+    // Decide the active HDR encoding now that the renderer exists.
+    UpdateHdrState();
+
+#ifdef ENABLE_SDL3
+    if (sdl_hdr_) {
+        // HDR: a linear scRGB float texture; we upload scRGB fp16 each frame.
+        SDL_PropertiesID tp = SDL_CreateProperties();
+        SDL_SetNumberProperty(tp, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                              SDL_COLORSPACE_SRGB_LINEAR);
+        SDL_SetNumberProperty(tp, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                              SDL_PIXELFORMAT_RGBA64_FLOAT);
+        SDL_SetNumberProperty(tp, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+                              SDL_TEXTUREACCESS_STREAMING);
+        SDL_SetNumberProperty(tp, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
+                              (int)std::ceil(width * scale));
+        SDL_SetNumberProperty(tp, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
+                              (int)std::ceil(height * scale));
+        texture = SDL_CreateTextureWithProperties(renderer, tp);
+        SDL_DestroyProperties(tp);
+    } else
+#endif
     if (out_8) {
 #ifdef ENABLE_SDL3
         if (renderername == wxString("direct3d")) {
             texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB332, SDL_TEXTUREACCESS_STREAMING, (width * scale), (height * scale));
         } else {
-            texture = SDL_CreateTexture(renderer, SDL_GetPixelFormatForMasks(8, 0xE0, 0x1C, 0x03, 0x00), 
+            texture = SDL_CreateTexture(renderer, SDL_GetPixelFormatForMasks(8, 0xE0, 0x1C, 0x03, 0x00),
 SDL_TEXTUREACCESS_STREAMING, (width * scale), (height * scale));
         }
 #else
@@ -3966,7 +4099,16 @@ void SDLDrawingPanel::DrawArea()
     SDL_SetRenderDrawColor(renderer, 0x00, 0x00, 0x00, 0x00);
     SDL_RenderClear(renderer);
 
-    if ((renderername == wxString("direct3d")) && (panel_color_depth_ == 32)) {
+    if (HdrActive() && sdl_hdr_ && panel_color_depth_ == 32 && texture != NULL) {
+        // HDR: encode the corrected RGBA8 image to linear scRGB fp16 (8 bytes
+        // per pixel) and upload it to the float texture.
+        int tex_w = (int)std::ceil(width * scale);
+        int tex_h = (int)std::ceil(height * scale);
+        sdl_hdr_buf_.resize((size_t)tex_w * tex_h * 8);
+        hdr::EncodeScRGBFp16(todraw + srcPitch, srcPitch, tex_w, tex_h,
+                             reinterpret_cast<uint16_t*>(sdl_hdr_buf_.data()), tex_w * 8);
+        SDL_UpdateTexture(texture, NULL, sdl_hdr_buf_.data(), tex_w * 8);
+    } else if ((renderername == wxString("direct3d")) && (panel_color_depth_ == 32)) {
         todraw_argb = (uint32_t *)(todraw + srcPitch);
 
         for (int i = 0; i < (height * scale); i++) {
@@ -4446,6 +4588,27 @@ static int glopts[] = {
     WX_GL_RGBA, WX_GL_DOUBLEBUFFER, 0
 };
 
+// 10-bit (deep color) visual, required for an HDR / BT.2020 PQ surface.
+static int glopts_hdr[] = {
+    WX_GL_RGBA, WX_GL_DOUBLEBUFFER,
+    WX_GL_MIN_RED, 10, WX_GL_MIN_GREEN, 10, WX_GL_MIN_BLUE, 10, WX_GL_MIN_ALPHA, 2,
+    0
+};
+
+// Choose the GL pixel-format attributes for a new canvas. A 10-bit visual is
+// only useful where we can actually present HDR (Wayland EGL today), so request
+// it solely in that case to avoid disturbing the ordinary 8-bit path.
+static int* SelectGlOpts() {
+#ifdef HAVE_WAYLAND_EGL
+    if (OPTION(kDispHDR) && IsWayland())
+        return glopts_hdr;
+#endif
+    // 10-bit "deep color" SDR visual (X11; the option is forced off elsewhere).
+    if (OPTION(kDispDeepColor))
+        return glopts_hdr;
+    return glopts;
+}
+
 bool GLDrawingPanel::SetContext()
 {
 #ifdef __WXMSW__
@@ -4491,7 +4654,7 @@ bool GLDrawingPanel::SetContext()
         
 GLDrawingPanel::GLDrawingPanel(wxWindow* parent, int _width, int _height)
         : DrawingPanelBase(_width, _height)
-        , wxglc(parent, wxID_ANY, glopts, wxPoint(0, 0), parent->GetClientSize(),
+        , wxglc(parent, wxID_ANY, SelectGlOpts(), wxPoint(0, 0), parent->GetClientSize(),
                 wxFULL_REPAINT_ON_RESIZE | wxWANTS_CHARS)
 {
     widgets::RequestHighResolutionOpenGlSurfaceForWindow(this);
@@ -4500,6 +4663,8 @@ GLDrawingPanel::GLDrawingPanel(wxWindow* parent, int _width, int _height)
         
 GLDrawingPanel::~GLDrawingPanel()
 {
+    DestroyHdrSurface();
+
     // Skip GL cleanup entirely on Windows when caching context
     // The resources will be reused or cleaned up when the context is eventually deleted
 #ifdef __WXMSW__
@@ -4599,6 +4764,15 @@ void GLDrawingPanel::DrawingPanelInit()
     glTexImage2D(GL_TEXTURE_2D, 0, int_fmt, std::ceil(width * scale), std::ceil(height * scale), 0, tex_fmt, NULL);
 #endif
     glClearColor(0.0, 0.0, 0.0, 1.0);
+
+    // Record whether we actually got a >=10-bit visual, so the deep-color
+    // option can tell if it took effect (legacy GL: GL_RED_BITS is valid).
+    {
+        GLint red_bits = 8;
+        glGetIntegerv(GL_RED_BITS, &red_bits);
+        gl_deep_color_ = OPTION(kDispDeepColor) && red_bits >= 10;
+    }
+
     // non-portable vsync code
 #if defined(__WXGTK__)
 #ifndef NO_WAYLAND
@@ -4682,8 +4856,118 @@ void GLDrawingPanel::DrawingPanelInit()
 #else
     systemScreenMessage(_("No VSYNC available on this platform"));
 #endif
+
+    SetupHdrSurface();
 }
-        
+
+bool GLDrawingPanel::SupportsHdr() const
+{
+    // True HDR presentation requires a compositor color-management path, which
+    // on Linux means Wayland. X11/GLX has no way to signal an HDR surface.
+    //
+    // Two routes signal BT.2020 PQ to the compositor:
+    //  - the wp_color_manager_v1 protocol (KWin etc.), which tags our existing
+    //    EGL surface -- the general, driver-independent path (works on Mesa); or
+    //  - EGL_EXT_gl_colorspace_bt2020_pq, exposed only by the NVIDIA driver.
+    // Probe both here so HDR is advertised only when one can actually present
+    // it, rather than enabling HDR and failing later at draw time.
+#ifdef HAVE_WAYLAND_EGL
+    return IsWayland() && (WaylandHdrPqSupported() || HdrEglColorspaceAvailable());
+#else
+    return false;
+#endif
+}
+
+bool GLDrawingPanel::HdrEglColorspaceAvailable() const
+{
+#ifdef HAVE_WAYLAND_EGL
+    EGLDisplay dpy = GetEGLDisplay();
+    if (dpy == EGL_NO_DISPLAY)
+        return false;
+    const char* exts = eglQueryString(dpy, EGL_EXTENSIONS);
+    return exts && strstr(exts, "EGL_EXT_gl_colorspace_bt2020_pq");
+#else
+    return false;
+#endif
+}
+
+#ifdef HAVE_WAYLAND_EGL
+// wxGLCanvasEGL::GetEGLConfig() returns EGLConfig* on wx 3.2 but EGLConfig on
+// wx 3.3; normalize both to a single EGLConfig value.
+static inline EGLConfig VbamEglConfig(EGLConfig* c) { return c ? *c : nullptr; }
+static inline EGLConfig VbamEglConfig(EGLConfig c) { return c; }
+#endif
+
+void GLDrawingPanel::SetupHdrSurface()
+{
+    DestroyHdrSurface();
+
+#ifdef HAVE_WAYLAND_EGL
+    if (!HdrActive() || !IsWayland())
+        return;
+
+    // Preferred, driver-independent path: keep rendering PQ-encoded 10-bit
+    // content into the ordinary EGL surface and tag that surface as BT.2020 PQ
+    // via wp_color_manager_v1. No dedicated PQ EGL surface is involved, so
+    // hdr_egl_surface_ stays null and DrawArea() presents through SwapBuffers().
+    if (WaylandHdrPqSupported()) {
+        if (WaylandSetSurfaceHdrPq(this,
+                static_cast<float>(OPTION(kDispHDRReferenceWhite)),
+                static_cast<float>(OPTION(kDispHDRPeakBrightness)))) {
+            wxLogDebug(wxT("HDR: tagged surface BT.2020 PQ via wp_color_manager_v1."));
+            return;
+        }
+        // Tagging failed unexpectedly; fall through to the EGL extension path.
+    }
+
+    EGLDisplay dpy = GetEGLDisplay();
+    EGLConfig  cfg = VbamEglConfig(GetEGLConfig());
+    if (dpy == EGL_NO_DISPLAY || !cfg || !m_wlEGLWindow) {
+        wxLogDebug(wxT("HDR: no EGL display/config/window; falling back to SDR."));
+        hdr_encoding_ = hdr::Encoding::kNone;
+        return;
+    }
+
+    // Already vetted by SupportsHdr() before HDR was enabled; this is a
+    // defensive guard, so log at debug level rather than popping a dialog.
+    if (!HdrEglColorspaceAvailable()) {
+        wxLogDebug(wxT("HDR: EGL_EXT_gl_colorspace_bt2020_pq unavailable; "
+                       "falling back to SDR."));
+        hdr_encoding_ = hdr::Encoding::kNone;
+        return;
+    }
+
+    const EGLint attribs[] = {
+        EGL_GL_COLORSPACE, EGL_GL_COLORSPACE_BT2020_PQ_EXT, EGL_NONE
+    };
+    EGLSurface surf = eglCreateWindowSurface(
+        dpy, cfg, reinterpret_cast<EGLNativeWindowType>(m_wlEGLWindow), attribs);
+    if (surf == EGL_NO_SURFACE) {
+        wxLogError(_("HDR: failed to create BT.2020 PQ surface; "
+                     "falling back to SDR."));
+        hdr_encoding_ = hdr::Encoding::kNone;
+        return;
+    }
+    hdr_egl_surface_ = surf;
+    wxLogDebug(wxT("HDR: created BT.2020 PQ EGL surface."));
+#endif
+}
+
+void GLDrawingPanel::DestroyHdrSurface()
+{
+#ifdef HAVE_WAYLAND_EGL
+    // Drop any wp_color_manager_v1 tag on our wl_surface (no-op if untagged).
+    WaylandClearSurfaceColor(this);
+
+    if (hdr_egl_surface_) {
+        EGLDisplay dpy = GetEGLDisplay();
+        if (dpy != EGL_NO_DISPLAY)
+            eglDestroySurface(dpy, static_cast<EGLSurface>(hdr_egl_surface_));
+    }
+#endif
+    hdr_egl_surface_ = nullptr;
+}
+
 void GLDrawingPanel::OnSize(wxSizeEvent& ev)
 {
     AdjustViewport();
@@ -4738,29 +5022,69 @@ void GLDrawingPanel::DrawArea(wxWindowDC& dc)
     if (!did_init)
         DrawingPanelInit();
 
+    // HDR presentation encodes the frame to 10-bit BT.2020 PQ. Two delivery
+    // paths share that encoding:
+    //  - color-management protocol: render into wx's ordinary surface (already
+    //    tagged BT.2020 PQ) and present via SwapBuffers() -- hdr_egl_surface_ is
+    //    null;
+    //  - NVIDIA EGL_EXT_gl_colorspace_bt2020_pq: present into a dedicated PQ
+    //    surface (hdr_egl_surface_). Bind it now, after RefreshGL()/SetContext()
+    //    bound wx's surface; texture/viewport bindings are context state and
+    //    survive the surface switch since the EGLContext is unchanged.
+    const bool hdr     = HdrActive() && panel_color_depth_ == 32;
+    const bool hdr_egl = hdr && hdr_egl_surface_;
+#ifdef HAVE_WAYLAND_EGL
+    if (hdr_egl)
+        eglMakeCurrent(GetEGLDisplay(), static_cast<EGLSurface>(hdr_egl_surface_),
+                       static_cast<EGLSurface>(hdr_egl_surface_), eglGetCurrentContext());
+#endif
+
     if (todraw) {
         // Calculate inrb based on panel's color depth, not global systemColorDepth
         int inrb = (panel_color_depth_ == 8) ? 4 : (panel_color_depth_ == 16) ? 2 : (panel_color_depth_ == 24) ? 0 : 1;
         int rowlen = std::ceil((width + inrb) * scale);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, rowlen);
-#if wxBYTE_ORDER == wxBIG_ENDIAN
-
-                // FIXME: is this necessary?
-        if (panel_color_depth_ == 16)
-            glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_TRUE);
-
-#endif
         int tex_width = (int)std::ceil(width * scale);
         int tex_height = (int)std::ceil(height * scale);
         int offset = (int)std::ceil(rowlen * (panel_color_depth_ >> 3));
         uint8_t* tex_ptr = todraw + offset;
-        glTexImage2D(GL_TEXTURE_2D, 0, int_fmt, tex_width, tex_height,
-                     0, tex_fmt, tex_ptr);
+
+        if (hdr) {
+            // Re-encode the corrected RGBA8 image to 10-bit BT.2020 PQ. The
+            // encoder output is tightly packed, so reset the row length.
+            int bpp = 0;
+            const uint8_t* enc =
+                EncodeHdr(tex_ptr, rowlen * 4, tex_width, tex_height, &bpp);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, tex_width);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, tex_width, tex_height, 0,
+                         GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, enc);
+        } else {
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, rowlen);
+#if wxBYTE_ORDER == wxBIG_ENDIAN
+            // FIXME: is this necessary?
+            if (panel_color_depth_ == 16)
+                glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_TRUE);
+#endif
+            // 10-bit "deep color" SDR: keep the normal 8-bit upload but ask GL
+            // for a 10-bit internal format, so filtering and the framebuffer
+            // stay 10-bit and the compositor gets a 10-bit surface (less
+            // banding). No tone mapping -- this is still SDR.
+            GLint ifmt = int_fmt;
+            if (OPTION(kDispDeepColor) && panel_color_depth_ == 32)
+                ifmt = GL_RGB10_A2;
+            glTexImage2D(GL_TEXTURE_2D, 0, ifmt, tex_width, tex_height,
+                         0, tex_fmt, tex_ptr);
+        }
 
         glCallList(vlist);
     } else
         glClear(GL_COLOR_BUFFER_BIT);
 
+#ifdef HAVE_WAYLAND_EGL
+    if (hdr_egl) {
+        eglSwapBuffers(GetEGLDisplay(), static_cast<EGLSurface>(hdr_egl_surface_));
+        return;
+    }
+#endif
     SwapBuffers();
 }
         
@@ -4876,12 +5200,17 @@ DX12DrawingPanel::DX12DrawingPanel(wxWindow* parent, int _width, int _height)
     if (FAILED(hr)) { wxLogError(_("Failed to create command queue: 0x%08X"), hr); return; }
 
     // --- 4. Swap Chain ---
+    // For HDR use a 10-bit back buffer; the BT.2020 PQ color space is set on
+    // the swapchain below once we have an IDXGISwapChain3.
+    rt_format_ = OPTION(kDispHDR) ? DXGI_FORMAT_R10G10B10A2_UNORM
+                                  : DXGI_FORMAT_B8G8R8A8_UNORM;
+
     wxSize win_size = GetClientSize();
     DXGI_SWAP_CHAIN_DESC1 sc_desc = {};
     sc_desc.BufferCount = FRAME_COUNT;
     sc_desc.Width = (UINT)win_size.GetWidth();
     sc_desc.Height = (UINT)win_size.GetHeight();
-    sc_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sc_desc.Format = rt_format_;
     sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; // D3D12 requires FLIP_*
     sc_desc.SampleDesc.Count = 1;
@@ -4902,6 +5231,38 @@ DX12DrawingPanel::DX12DrawingPanel(wxWindow* parent, int _width, int _height)
     hr = sc1.As(&swap_chain);
     if (FAILED(hr)) { wxLogError(_("Failed to get IDXGISwapChain3: 0x%08X"), hr); return; }
     frame_index = swap_chain->GetCurrentBackBufferIndex();
+
+    // --- 4b. HDR10 BT.2020 PQ color space (if requested and supported) ---
+    if (OPTION(kDispHDR)) {
+        const DXGI_COLOR_SPACE_TYPE pq_cs =
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        UINT cs_support = 0;
+        if (SUCCEEDED(swap_chain->CheckColorSpaceSupport(pq_cs, &cs_support)) &&
+            (cs_support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+            if (SUCCEEDED(swap_chain->SetColorSpace1(pq_cs))) {
+                hdr_swapchain_ = true;
+
+                // Provide HDR10 mastering metadata derived from the user's
+                // brightness settings (luminance is in 0.0001-nit units).
+                ComPtr<IDXGISwapChain4> sc4;
+                if (SUCCEEDED(swap_chain.As(&sc4))) {
+                    DXGI_HDR_METADATA_HDR10 md = {};
+                    md.MaxMasteringLuminance =
+                        (UINT)(OPTION(kDispHDRPeakBrightness) * 10000u);
+                    md.MinMasteringLuminance = 0;
+                    md.MaxContentLightLevel =
+                        (UINT16)OPTION(kDispHDRPeakBrightness);
+                    md.MaxFrameAverageLightLevel =
+                        (UINT16)OPTION(kDispHDRReferenceWhite);
+                    sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10,
+                                        sizeof(md), &md);
+                }
+            }
+        }
+        if (!hdr_swapchain_)
+            wxLogError(_("HDR: display/swapchain does not support BT.2020 PQ; "
+                         "output will be SDR."));
+    }
 
     // --- 5. RTV Descriptor Heap ---
     D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc = {};
@@ -5023,7 +5384,7 @@ DX12DrawingPanel::DX12DrawingPanel(wxWindow* parent, int _width, int _height)
         pso_desc.InputLayout = { input_layout, _countof(input_layout) };
         pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pso_desc.NumRenderTargets = 1;
-        pso_desc.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+        pso_desc.RTVFormats[0] = rt_format_;
         pso_desc.SampleDesc.Count = 1;
         // Default blend / rasterizer / depth-stencil are fine for a simple 2D blit
         pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -5119,7 +5480,7 @@ bool DX12DrawingPanel::ResizeSwapChain()
     HRESULT hr = swap_chain->ResizeBuffers(FRAME_COUNT,
         (UINT)client_size.GetWidth(),
         (UINT)client_size.GetHeight(),
-        DXGI_FORMAT_B8G8R8A8_UNORM,
+        rt_format_,
         flags);
     if (FAILED(hr)) { wxLogError(_("ResizeBuffers failed: 0x%08X"), hr); return false; }
 
@@ -5291,7 +5652,21 @@ void DX12DrawingPanel::DrawArea(wxWindowDC& dc)
 
         uint8_t* src = todraw;
 
-        if (out_8) {
+        // Texture format for this frame; HDR overrides it to a 10-bit PQ format.
+        DXGI_FORMAT tex_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        // HDR: encode the corrected RGBA8 image to 10-bit BT.2020 PQ matching
+        // the HDR10 swapchain. Only the 32-bit source path feeds the encoder.
+        const bool hdr = HdrActive() && hdr_swapchain_ &&
+                         !out_8 && !out_16 && !out_24;
+        if (hdr) {
+            const uint8_t* tex_ptr = src + src_pitch;  // skip top border row
+            hdr::EncodePQ10(tex_ptr, src_pitch, scaled_width, scaled_height,
+                            reinterpret_cast<uint32_t*>(dst_pixels),
+                            scaled_width * 4);
+            tex_fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+        }
+        else if (out_8) {
             src += src_pitch; // skip top border row
             for (int y = 0; y < scaled_height; y++) {
                 uint8_t* sr = src;
@@ -5381,14 +5756,14 @@ void DX12DrawingPanel::DrawArea(wxWindowDC& dc)
         // Upload texture (upload_heap kept alive via member until WaitForGPU)
         texture = UploadTexture(device.Get(), command_list.Get(),
             upload_heap,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
+            tex_fmt,
             (UINT)scaled_width, (UINT)scaled_height,
             dst_pixels, (UINT)scaled_width * 4);
         if (!texture) { wxLogError(_("Texture upload failed")); goto present; }
 
         // Create / refresh SRV
         D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
-        srv_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        srv_desc.Format = tex_fmt;
         srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv_desc.Texture2D.MipLevels = 1;
@@ -6201,6 +6576,128 @@ void GameArea::OnGBBorderChanged(config::Option* option) {
     }
 }
         
+bool GameArea::HdrEffective() const {
+    return panel && panel->HdrActive();
+}
+
+void GameArea::ApplyAutoColorCorrection() {
+    if (!OPTION(kDispColorCorrectionAuto))
+        return;
+    const auto wanted = OPTION(kDispHDR)
+                            ? config::ColorCorrectionProfile::kRec2020
+                            : config::ColorCorrectionProfile::kSRGB;
+    if (OPTION(kDispColorCorrectionProfile) != wanted)
+        OPTION(kDispColorCorrectionProfile) = wanted;
+}
+
+bool GameArea::IsHdrCapableRenderer(config::RenderMethod m) const {
+    using RM = config::RenderMethod;
+#ifndef NO_VULKAN
+    if (m == RM::kVulkan) return true;
+#endif
+#if defined(__WXMSW__) && !defined(NO_D3D12)
+    if (m == RM::kDirect3d12) return true;
+#endif
+#if defined(__WXMAC__)
+#ifndef NO_METAL
+    if (m == RM::kMetal) return true;
+#endif
+    if (m == RM::kQuartz2d) return true;  // CoreGraphics EDR
+#endif
+#if !defined(NO_OGL) && defined(HAVE_WAYLAND_EGL)
+    if (m == RM::kOpenGL) return true;    // Wayland EGL only
+#endif
+#ifdef ENABLE_SDL3
+    if (m == RM::kSDL) return true;
+#endif
+    return false;
+}
+
+bool GameArea::HdrEffectivelyAvailable() const {
+    return hdr::HdrAvailable() && !hdr_reverted_to_sdr_;
+}
+
+bool GameArea::RenderMethodHiddenForHdr(config::RenderMethod m) const {
+    if (!OPTION(kDispHDR) || !HdrEffectivelyAvailable())
+        return false;
+    // Hidden if it can't do HDR, or it tried and failed this session.
+    return !IsHdrCapableRenderer(m) || hdr_failed_renderers_.count(m) != 0;
+}
+
+void GameArea::EvaluateHdrRenderer() {
+    if (!OPTION(kDispHDR) || !hdr::HdrAvailable() || !panel)
+        return;
+    if (panel->HdrActive())
+        return;  // renderer is presenting HDR -- nothing to do
+
+    // This renderer failed to present HDR; record it and try another. Iterate in
+    // order of preference (most robust native HDR backend first) rather than
+    // RenderMethod enum order: e.g. on Linux that means Vulkan before SDL, since
+    // SDL's HDR path is the least reliable and shouldn't be picked over Vulkan
+    // just because it has a lower enum value.
+    hdr_failed_renderers_.insert(OPTION(kDispRenderMethod));
+
+    using RM = config::RenderMethod;
+    static const RM kHdrPreference[] = {
+#if defined(__WXMSW__) && !defined(NO_D3D12)
+        RM::kDirect3d12,
+#endif
+#if defined(__WXMAC__) && !defined(NO_METAL)
+        RM::kMetal,
+#endif
+#ifndef NO_VULKAN
+        RM::kVulkan,
+#endif
+#if defined(__WXMAC__)
+        RM::kQuartz2d,
+#endif
+#if !defined(NO_OGL) && defined(HAVE_WAYLAND_EGL)
+        RM::kOpenGL,
+#endif
+#ifdef ENABLE_SDL3
+        RM::kSDL,
+#endif
+    };
+
+    for (const RM m : kHdrPreference) {
+        if (m != OPTION(kDispRenderMethod) && IsHdrCapableRenderer(m) &&
+            hdr_failed_renderers_.count(m) == 0) {
+            // Expected, silent fallback (e.g. OpenGL HDR is NVIDIA-only, so on
+            // Mesa we transparently move to Vulkan). Debug-level, not a dialog.
+            wxLogDebug(wxT("HDR renderer failed; trying another HDR renderer."));
+            OPTION(kDispRenderMethod) = m;  // observer schedules a panel reset
+            return;
+        }
+    }
+
+    // Every HDR-capable renderer failed: fall back to SDR for this session.
+    wxLogDebug(wxT("No renderer could present HDR; reverting to SDR."));
+    hdr_reverted_to_sdr_ = true;
+    OPTION(kDispHDR) = false;
+}
+
+bool GameArea::DeepColorEffectivelyAvailable() const {
+    return hdr::DeepColor10Available() && !deep_color_reverted_;
+}
+
+void GameArea::EvaluateDeepColorRenderer() {
+    if (!OPTION(kDispDeepColor) || !hdr::DeepColor10Available() || !panel)
+        return;
+    if (panel->DeepColorActive())
+        return;  // the OpenGL panel got its 10-bit visual -- working
+
+    // Deep color is an OpenGL-only feature. If the OpenGL renderer itself could
+    // not obtain a 10-bit visual (despite one being probed), it isn't really
+    // available -- revert and clear the option. On other renderers deep color
+    // is simply inactive, not failed, so leave the option alone.
+    if (OPTION(kDispRenderMethod) == config::RenderMethod::kOpenGL) {
+        wxLogInfo(_("OpenGL could not obtain a 10-bit visual; "
+                    "disabling deep color."));
+        deep_color_reverted_ = true;
+        OPTION(kDispDeepColor) = false;
+    }
+}
+
 void GameArea::UpdateLcdFilter() {
     int DCCP = 0;
 
@@ -6244,6 +6741,11 @@ void GameArea::UpdateLcdFilter() {
         gbafilter_update_colors(false);
         gbcfilter_update_colors(false);
     }
+
+    // Brightness/knee sliders and the color-correction profile feed the HDR
+    // encoder; refresh its tables live without recreating the panel.
+    if (panel)
+        panel->UpdateHdrState();
 }
         
 void GameArea::SuspendScreenSaver() {
@@ -6309,14 +6811,16 @@ MetalDrawingPanel::MetalDrawingPanel(wxWindow* parent, int _width, int _height)
     // wxImage is 24-bit RGB, so 24-bit is preferred.  Filters require
     // 16 or 32, though
     if (OPTION(kDispFilter) == config::Filter::kNone &&
-        OPTION(kDispIFB) == config::Interframe::kNone) {
-        // changing from 32 to 24 does not require regenerating color tables
+        OPTION(kDispIFB) == config::Interframe::kNone &&
+        !OPTION(kDispHDR)) {
+        // changing from 32 to 24 does not require regenerating color tables.
+        // HDR needs a 32-bit source for the encoder, so leave it forced to 32.
         systemColorDepth = (OPTION(kBitDepth) + 1) << 3;
     }
 
     DrawingPanelInit();
 }
-        
+
 void MetalDrawingPanel::DrawArea(uint8_t** data)
 {
     // double-buffer buffer:
@@ -6794,7 +7298,7 @@ VKDrawingPanel::VKDrawingPanel(wxWindow* parent, int _width, int _height)
     vsync_ = OPTION(kPrefVsync);
  
     if (!CreateInstance())    { return; }
- 
+
 #ifdef __WXMSW__
     if (!CreateSurfaceWIN32()){ return; }
 #elif defined(__WXMAC__)
@@ -6804,7 +7308,7 @@ VKDrawingPanel::VKDrawingPanel(wxWindow* parent, int _width, int _height)
 #else
 #error "Must be GTK, macOS or Windows"
 #endif
- 
+
     if (!PickPhysicalDevice())          { return; }
     if (!CreateLogicalDevice())         { return; }
     if (!CreateSwapchain())             { return; }
@@ -6817,7 +7321,7 @@ VKDrawingPanel::VKDrawingPanel(wxWindow* parent, int _width, int _height)
     if (!CreateCommandBuffers())        { return; }
     if (!CreateSyncObjects())           { return; }
     if (!CreateDescriptorPoolAndSet())  { return; }
- 
+
     wxLogDebug(_("Vulkan device created successfully"));
 }
  
@@ -6848,6 +7352,11 @@ VKDrawingPanel::~VKDrawingPanel()
     if (device_)   vkDestroyDevice      (device_,            nullptr);
     if (surface_)  vkDestroySurfaceKHR  (instance_, surface_, nullptr);
     if (instance_) vkDestroyInstance    (instance_,           nullptr);
+
+#if defined(__WXGTK__) && !defined(NO_WAYLAND)
+    // Tear down the Wayland subsurface after the Vulkan surface that used it.
+    DestroyWaylandSubsurface();
+#endif
 }
  
 // ─── CreateInstance ───────────────────────────────────────────────────────────
@@ -6931,6 +7440,22 @@ bool VKDrawingPanel::CreateInstance()
     }
 #endif
  
+    // Enable extra swapchain color spaces (HDR10 PQ, scRGB, ...) when the
+    // loader exposes them. Required to enumerate HDR surface formats below.
+    {
+        uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> all(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, all.data());
+        for (auto& e : all) {
+            if (strcmp(e.extensionName,
+                       VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) {
+                extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+                break;
+            }
+        }
+    }
+
     VkInstanceCreateInfo ci{};
     ci.sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ci.pApplicationInfo        = &app_info;
@@ -7020,6 +7545,90 @@ bool VKDrawingPanel::CreateSurfaceXLIB(Window win)
 }
  
 #ifndef NO_WAYLAND
+// ─── Wayland subsurface for Vulkan ────────────────────────────────────────────
+// GTK owns and renders to the toplevel wl_surface, so Vulkan must present to a
+// dedicated child surface. Bind wl_compositor/wl_subcompositor from the display
+// registry, then create a desync subsurface parented under GTK's surface.
+namespace {
+struct VbamWlGlobals {
+    struct wl_compositor*    comp    = nullptr;
+    struct wl_subcompositor* subcomp = nullptr;
+};
+void vbam_wl_global(void* data, struct wl_registry* reg, uint32_t name,
+                    const char* iface, uint32_t /*version*/) {
+    auto* g = static_cast<VbamWlGlobals*>(data);
+    if (strcmp(iface, "wl_compositor") == 0)
+        g->comp = static_cast<struct wl_compositor*>(
+            wl_registry_bind(reg, name, &wl_compositor_interface, 1));
+    else if (strcmp(iface, "wl_subcompositor") == 0)
+        g->subcomp = static_cast<struct wl_subcompositor*>(
+            wl_registry_bind(reg, name, &wl_subcompositor_interface, 1));
+}
+void vbam_wl_global_remove(void*, struct wl_registry*, uint32_t) {}
+const struct wl_registry_listener kVbamWlRegistryListener = {
+    vbam_wl_global, vbam_wl_global_remove
+};
+}  // namespace
+
+void VKDrawingPanel::PositionWaylandSubsurface()
+{
+    if (!wl_subsurface_)
+        return;
+    GtkWidget* widget   = static_cast<GtkWidget*>(GetHandle());
+    GtkWidget* toplevel = gtk_widget_get_toplevel(widget);
+    int x = 0, y = 0;
+    gtk_widget_translate_coordinates(widget, toplevel, 0, 0, &x, &y);
+    wl_subsurface_set_position(wl_subsurface_, x, y);
+}
+
+struct wl_surface* VKDrawingPanel::CreateWaylandSubsurface(struct wl_display* dpy,
+                                                           struct wl_surface* parent)
+{
+    if (!wl_compositor_ || !wl_subcompositor_) {
+        VbamWlGlobals g;
+        struct wl_registry* reg = wl_display_get_registry(dpy);
+        wl_registry_add_listener(reg, &kVbamWlRegistryListener, &g);
+        wl_display_roundtrip(dpy);
+        wl_registry_destroy(reg);
+        wl_compositor_    = g.comp;
+        wl_subcompositor_ = g.subcomp;
+    }
+    if (!wl_compositor_ || !wl_subcompositor_) {
+        wxLogError(_("Wayland: wl_compositor/wl_subcompositor unavailable; "
+                     "cannot create Vulkan subsurface"));
+        return nullptr;
+    }
+
+    wl_child_surface_ = wl_compositor_create_surface(wl_compositor_);
+    wl_subsurface_    = wl_subcompositor_get_subsurface(
+        wl_subcompositor_, wl_child_surface_, parent);
+    if (!wl_child_surface_ || !wl_subsurface_) {
+        wxLogError(_("Wayland: failed to create Vulkan subsurface"));
+        DestroyWaylandSubsurface();
+        return nullptr;
+    }
+
+    // Desync so Vulkan present commits take effect without a parent commit.
+    wl_subsurface_set_desync(wl_subsurface_);
+    PositionWaylandSubsurface();
+
+    // Don't intercept input -- let GTK keep handling pointer/keyboard.
+    struct wl_region* empty = wl_compositor_create_region(wl_compositor_);
+    wl_surface_set_input_region(wl_child_surface_, empty);
+    wl_region_destroy(empty);
+    wl_surface_commit(wl_child_surface_);
+
+    return wl_child_surface_;
+}
+
+void VKDrawingPanel::DestroyWaylandSubsurface()
+{
+    if (wl_subsurface_)    { wl_subsurface_destroy(wl_subsurface_);    wl_subsurface_ = nullptr; }
+    if (wl_child_surface_) { wl_surface_destroy(wl_child_surface_);    wl_child_surface_ = nullptr; }
+    if (wl_subcompositor_) { wl_subcompositor_destroy(wl_subcompositor_); wl_subcompositor_ = nullptr; }
+    if (wl_compositor_)    { wl_compositor_destroy(wl_compositor_);    wl_compositor_ = nullptr; }
+}
+
 // ─── CreateSurface (Wayland) ──────────────────────────────────────────────────
 // FIX: Error message previously said "Win32 surface" (copy-paste).
 bool VKDrawingPanel::CreateSurfaceWAYLAND(struct wl_surface* wayland_surface,
@@ -7067,14 +7676,18 @@ bool VKDrawingPanel::CreateSurfaceUNIX()
     if (have_wayland_surface_ && GDK_IS_WAYLAND_WINDOW(gdk_win)) {
         struct wl_display* wl_dpy =
             gdk_wayland_display_get_wl_display(gdk_dpy);
-        struct wl_surface* wl_surf =
+        struct wl_surface* parent =
             gdk_wayland_window_get_wl_surface(gdk_win);
- 
-        if (!wl_dpy || !wl_surf) {
+
+        if (!wl_dpy || !parent) {
             wxLogError(_("Failed to obtain Wayland display/surface handles"));
             return false;
         }
-        return CreateSurfaceWAYLAND(wl_surf, wl_dpy);
+        // Present to a dedicated child subsurface, not GTK's own surface.
+        struct wl_surface* child = CreateWaylandSubsurface(wl_dpy, parent);
+        if (!child)
+            return false;
+        return CreateSurfaceWAYLAND(child, wl_dpy);
     } else if (have_xlib_surface_) {
 #endif
         XID xid = GDK_WINDOW_XID(gdk_win);
@@ -7210,14 +7823,31 @@ bool VKDrawingPanel::CreateSwapchain()
     vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device_, surface_, &fmt_count, formats.data());
  
     VkSurfaceFormatKHR chosen_fmt = formats[0];
-    for (auto& f : formats) {
-        if (f.format     == VK_FORMAT_B8G8R8A8_UNORM &&
-            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            chosen_fmt = f;
-            break;
+    swapchain_is_hdr_ = false;
+
+    // Prefer a 10-bit BT.2020 PQ (HDR10) swapchain when HDR is requested and the
+    // surface advertises it; the encoder produces matching A2B10G10R10 PQ data.
+    if (OPTION(kDispHDR)) {
+        for (auto& f : formats) {
+            if (f.format     == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+                chosen_fmt = f;
+                swapchain_is_hdr_ = true;
+                break;
+            }
         }
     }
- 
+
+    if (!swapchain_is_hdr_) {
+        for (auto& f : formats) {
+            if (f.format     == VK_FORMAT_B8G8R8A8_UNORM &&
+                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                chosen_fmt = f;
+                break;
+            }
+        }
+    }
+
     uint32_t mode_count = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &mode_count, nullptr);
     std::vector<VkPresentModeKHR> modes(mode_count);
@@ -7809,6 +8439,10 @@ void VKDrawingPanel::DrawingPanelInit()
 // ─── OnSize ───────────────────────────────────────────────────────────────────
 void VKDrawingPanel::OnSize(wxSizeEvent& ev)
 {
+#if defined(__WXGTK__) && !defined(NO_WAYLAND)
+    // Keep the Vulkan subsurface aligned with the (possibly moved) panel.
+    PositionWaylandSubsurface();
+#endif
     if (device_)
         RecreateSwapchain();
     ev.Skip();
@@ -7885,8 +8519,13 @@ void VKDrawingPanel::DrawArea(wxWindowDC& dc)
  
     } else {
         // ── Pixel data present: upload and draw ───────────────────────────────
-        VkFormat vk_fmt = out_16 ? VK_FORMAT_R5G6B5_UNORM_PACK16
-                                 : VK_FORMAT_B8G8R8A8_UNORM;
+        // HDR uploads 10-bit BT.2020 PQ to match the HDR10 swapchain. Only the
+        // 32-bit source path feeds the encoder.
+        const bool hdr = HdrActive() && swapchain_is_hdr_ &&
+                         !out_8 && !out_16 && !out_24;
+        VkFormat vk_fmt = hdr     ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                        : out_16  ? VK_FORMAT_R5G6B5_UNORM_PACK16
+                                  : VK_FORMAT_B8G8R8A8_UNORM;
  
         int scaled_width  = (int)std::ceil(width  * scale);
         int scaled_height = (int)std::ceil(height * scale);
@@ -7915,8 +8554,14 @@ void VKDrawingPanel::DrawArea(wxWindowDC& dc)
         void* mapped = nullptr;
         vkMapMemory(device_, staging_memory_, 0, staging_size_, 0, &mapped);
         uint8_t* stg = static_cast<uint8_t*>(mapped);
- 
-        if (out_8) {
+
+        if (hdr) {
+            // Skip the top border row, then encode the scaled region directly
+            // into the staging buffer as A2B10G10R10 PQ (4 bytes/pixel).
+            const uint8_t* tex_ptr = src + src_pitch;
+            hdr::EncodePQ10(tex_ptr, src_pitch, scaled_width, scaled_height,
+                            reinterpret_cast<uint32_t*>(stg), scaled_width * 4);
+        } else if (out_8) {
             src += src_pitch;
             for (int y = 0; y < scaled_height; ++y) {
                 const uint8_t* sr = src;
@@ -8101,5 +8746,168 @@ void VKDrawingPanel::DrawArea(wxWindowDC& dc)
  
     current_frame_ = (current_frame_ + 1) % MAX_FRAMES_IN_FLIGHT;
 }
- 
+
 #endif // !defined(NO_VULKAN)
+
+// ============================================================================
+// HDR / deep-color availability detection (startup probe).
+// ============================================================================
+
+#if defined(__WXMSW__)
+#include <dxgi1_6.h>
+// True if any DXGI output is currently in HDR10 (ST.2084 BT.2020) mode.
+static bool VbamProbeWindowsHdr() {
+    bool hdr = false;
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return false;
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT a = 0; !hdr && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        ComPtr<IDXGIOutput> output;
+        for (UINT o = 0; !hdr && adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+            ComPtr<IDXGIOutput6> output6;
+            if (SUCCEEDED(output.As(&output6))) {
+                DXGI_OUTPUT_DESC1 desc{};
+                if (SUCCEEDED(output6->GetDesc1(&desc)) &&
+                    desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                    hdr = true;
+            }
+            output.Reset();
+        }
+        adapter.Reset();
+    }
+    return hdr;
+}
+#endif
+
+#if defined(__WXMAC__)
+// Defined in macsupport.mm.
+extern bool VbamProbeMacosHdr();
+#endif
+
+#if defined(__WXGTK__)
+#ifndef NO_OGL
+// True if a 10-bit (deep color) RGBA GLX framebuffer config exists on X11.
+static bool VbamProbeX11DeepColor() {
+    Display* dpy = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
+    if (!dpy)
+        return false;
+    int attribs[] = {
+        GLX_RENDER_TYPE, GLX_RGBA_BIT,
+        GLX_RED_SIZE,   10,
+        GLX_GREEN_SIZE, 10,
+        GLX_BLUE_SIZE,  10,
+        None
+    };
+    int n = 0;
+    GLXFBConfig* cfgs = glXChooseFBConfig(dpy, DefaultScreen(dpy), attribs, &n);
+    if (cfgs)
+        XFree(cfgs);
+    return n > 0;
+}
+#endif  // !NO_OGL
+
+#if !defined(NO_VULKAN) && !defined(NO_WAYLAND)
+// True if a Wayland Vulkan surface advertises an HDR10 ST.2084 / A2B10G10R10
+// format -- i.e. the compositor/display can present HDR right now.
+static bool VbamProbeWaylandVulkanHdr() {
+    GdkDisplay* gdk_dpy = gdk_display_get_default();
+    if (!GDK_IS_WAYLAND_DISPLAY(gdk_dpy))
+        return false;
+    struct wl_display* wl_dpy = gdk_wayland_display_get_wl_display(gdk_dpy);
+    if (!wl_dpy)
+        return false;
+
+    // Bind wl_compositor and create a throwaway surface to query against.
+    VbamWlGlobals g;
+    struct wl_registry* reg = wl_display_get_registry(wl_dpy);
+    wl_registry_add_listener(reg, &kVbamWlRegistryListener, &g);
+    wl_display_roundtrip(wl_dpy);
+    wl_registry_destroy(reg);
+    if (!g.comp) {
+        if (g.subcomp) wl_subcompositor_destroy(g.subcomp);
+        return false;
+    }
+    struct wl_surface* surf = wl_compositor_create_surface(g.comp);
+
+    bool hdr = false;
+    const char* exts[] = { VK_KHR_SURFACE_EXTENSION_NAME,
+                           VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+                           VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME };
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = 3;
+    ici.ppEnabledExtensionNames = exts;
+
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &inst) == VK_SUCCESS) {
+        VkWaylandSurfaceCreateInfoKHR sci{};
+        sci.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+        sci.display = wl_dpy;
+        sci.surface = surf;
+        VkSurfaceKHR vksurf = VK_NULL_HANDLE;
+        if (vkCreateWaylandSurfaceKHR(inst, &sci, nullptr, &vksurf) == VK_SUCCESS) {
+            uint32_t nd = 0;
+            vkEnumeratePhysicalDevices(inst, &nd, nullptr);
+            std::vector<VkPhysicalDevice> devs(nd);
+            vkEnumeratePhysicalDevices(inst, &nd, devs.data());
+            for (auto pd : devs) {
+                uint32_t nf = 0;
+                vkGetPhysicalDeviceSurfaceFormatsKHR(pd, vksurf, &nf, nullptr);
+                std::vector<VkSurfaceFormatKHR> fmts(nf);
+                vkGetPhysicalDeviceSurfaceFormatsKHR(pd, vksurf, &nf, fmts.data());
+                for (auto& f : fmts) {
+                    if (f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                        f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+                        hdr = true;
+                        break;
+                    }
+                }
+                if (hdr) break;
+            }
+            vkDestroySurfaceKHR(inst, vksurf, nullptr);
+        }
+        vkDestroyInstance(inst, nullptr);
+    }
+
+    wl_surface_destroy(surf);
+    if (g.subcomp) wl_subcompositor_destroy(g.subcomp);
+    wl_compositor_destroy(g.comp);
+    return hdr;
+}
+#endif  // Vulkan + Wayland
+#endif  // __WXGTK__
+
+namespace hdr {
+void DetectAvailability() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    bool hdr_avail = false;
+    bool deep10 = false;
+
+#if defined(__WXMSW__)
+    hdr_avail = VbamProbeWindowsHdr();
+#elif defined(__WXMAC__)
+    hdr_avail = VbamProbeMacosHdr();
+#elif defined(__WXGTK__)
+    if (IsWayland()) {
+#if !defined(NO_VULKAN) && !defined(NO_WAYLAND)
+        hdr_avail = VbamProbeWaylandVulkanHdr();
+#endif
+    } else {
+        // X11/Xorg cannot signal HDR per window; only offer 10-bit deep color.
+#ifndef NO_OGL
+        deep10 = VbamProbeX11DeepColor();
+#endif
+    }
+#endif
+
+    hdr::SetAvailability(hdr_avail, deep10);
+}
+}  // namespace hdr

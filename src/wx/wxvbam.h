@@ -7,6 +7,7 @@
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <vector>
 #include <iostream>
 
 #include <wx/arrstr.h>
@@ -17,6 +18,7 @@
 
 #include "core/base/system.h"
 #include "wx/config/bindings.h"
+#include "wx/hdr.h"
 #include "wx/config/emulated-gamepad.h"
 #include "wx/config/option-observer.h"
 #include "wx/config/option.h"
@@ -483,6 +485,30 @@ public:
                      GBAWidth = 240, GBAHeight = 160;
     void AddBorder();
     void DelBorder();
+
+    // True if HDR is enabled AND actually being presented by the current
+    // renderer/display. False when there is no panel yet, or when HDR is on but
+    // unsupported (in which case it stays on but has no effect).
+    bool HdrEffective() const;
+
+    // While the color-correction profile is in "auto" mode (the user hasn't
+    // explicitly picked one), keep it following the output: Rec2020 for HDR,
+    // sRGB for SDR.
+    void ApplyAutoColorCorrection();
+
+    // HDR is "effectively available" when the display probed HDR-capable AND not
+    // every HDR-capable renderer has failed to present it this session.
+    bool HdrEffectivelyAvailable() const;
+
+    // True if the render method should be hidden from the display dialog because
+    // HDR is on and effective and this renderer either can't do HDR or has
+    // failed to present it.
+    bool RenderMethodHiddenForHdr(config::RenderMethod method) const;
+
+    // 10-bit deep color (X11/OpenGL): available when a 10-bit visual was probed
+    // AND OpenGL has not failed to actually obtain one this session.
+    bool DeepColorEffectivelyAvailable() const;
+
     // Delete() & set to NULL to force reinit
     DrawingPanelBase* panel;
     struct EmulatedSystem* emusys;
@@ -605,12 +631,25 @@ private:
     bool pending_resume_after_panel_ = false;
     bool pending_panel_reset_ = false;  // Deferred panel reset to avoid mid-frame crashes
 
+    // HDR renderer fallback state. When HDR is on, the active renderer is
+    // checked once its panel is initialized; a renderer that fails to present
+    // HDR is recorded here and another HDR-capable renderer is tried. If they
+    // all fail, HDR reverts to SDR for the session.
+    std::set<config::RenderMethod> hdr_failed_renderers_;
+    bool hdr_evaluated_ = false;        // current panel's HDR/deep-color checked
+    bool hdr_reverted_to_sdr_ = false;  // every HDR renderer failed this session
+    bool deep_color_reverted_ = false;  // OpenGL couldn't get a 10-bit visual
+    void EvaluateHdrRenderer();
+    void EvaluateDeepColorRenderer();
+    bool IsHdrCapableRenderer(config::RenderMethod method) const;
+
     // Schedule a panel reset to occur at the start of the next OnIdle
     // This is used instead of calling ResetPanel directly from observers
     // to avoid resetting the panel while emulation is in progress
     void SchedulePanelReset();
 
     const config::OptionsObserver render_observer_;
+    const config::OptionsObserver color_correction_auto_observer_;
     const config::OptionsObserver scale_observer_;
     const config::OptionsObserver gb_border_observer_;
     const config::OptionsObserver gb_palette_observer_;
@@ -646,6 +685,44 @@ public:
     wxWindow* GetWindow() { return dynamic_cast<wxWindow*>(this); }
     virtual bool Destroy() { return GetWindow()->Destroy(); }
 
+    // ---- HDR output (renderer-independent, see src/wx/hdr.h) ----------------
+
+    // True if this renderer can present an HDR surface on the current display.
+    // Default false; renderers override and may consult the windowing system
+    // (e.g. only on Wayland).
+    virtual bool SupportsHdr() const { return false; }
+
+    // Surface encoding this renderer wants when HDR is active. PQ10 for the
+    // 10-bit platforms (OpenGL/Vulkan/D3D12), scRGB fp16 for macOS EDR.
+    virtual hdr::Encoding PreferredHdrEncoding() const { return hdr::Encoding::kPQ10; }
+
+    // For the scRGB encoding, whether the surface is extended-linear Display P3
+    // (macOS EDR) rather than extended-linear Rec.709 (SDL3 / generic scRGB).
+    virtual bool HdrScRgbUsesP3() const { return false; }
+
+    // Recompute the active HDR encoding from the options and this renderer's
+    // capabilities, and push the brightness settings into the encoder. Call on
+    // panel init and whenever the HDR / color-correction options change.
+    void UpdateHdrState();
+
+    bool HdrActive() const { return hdr_encoding_ != hdr::Encoding::kNone; }
+    hdr::Encoding hdr_encoding() const { return hdr_encoding_; }
+
+    // True if this panel is actually presenting a 10-bit "deep color" SDR
+    // surface (only the OpenGL panel can, and only if it got a 10-bit visual).
+    virtual bool DeepColorActive() const { return false; }
+
+    // True once DrawingPanelInit() has run, i.e. HdrActive()/DeepColorActive()
+    // are final.
+    bool DrawingInitialized() const { return did_init; }
+
+    // Encode `rows` x `row_pixels` RGBA8 pixels read from `src` (with
+    // `src_stride` bytes per scanline) into hdr_buf_, tightly packed. Returns
+    // the encoded buffer and sets `out_bpp` to its bytes per pixel. Only valid
+    // when HdrActive(); the source must be 32-bit (panel_color_depth_ == 32).
+    const uint8_t* EncodeHdr(const uint8_t* src, int src_stride, int row_pixels,
+                             int rows, int* out_bpp);
+
 protected:
     virtual void DrawArea(wxWindowDC&) = 0;
     virtual void DrawOSD(wxWindowDC&);
@@ -666,6 +743,8 @@ protected:
     bool rpi_is_mt_ = false; // true if plugin is multi-threaded (name contains " MT")
     int rpi_bpp_ = 4; // bytes per pixel for RPI plugin (4 for 32-bit, 2 for 16-bit)
     int panel_color_depth_ = 16; // Color depth for this panel (may differ from global systemColorDepth)
+    hdr::Encoding hdr_encoding_ = hdr::Encoding::kNone; // active HDR surface encoding
+    std::vector<uint8_t> hdr_buf_;                       // scratch for EncodeHdr()
 #ifdef VBAM_RPI_PROXY_SUPPORT
     rpi_proxy::RpiProxyClient* rpi_proxy_client_ = nullptr;  // Points to shared instance
     bool using_rpi_proxy_ = false;

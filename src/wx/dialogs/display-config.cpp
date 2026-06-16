@@ -515,6 +515,37 @@ void DisplayConfig::InitBasicTab() {
     GetValidatedChild("OutputVulkan")->Hide();
 #endif
 
+    // When HDR is available and on, hide every renderer that can't present HDR
+    // (and any HDR renderer that has failed this session). If HDR reverted to
+    // SDR because all HDR renderers failed, nothing is hidden here.
+    {
+        GameArea* ga = wxGetApp().frame ? wxGetApp().frame->GetPanel() : nullptr;
+        auto hide_for_hdr = [&](const char* name, config::RenderMethod m) {
+            if (ga && ga->RenderMethodHiddenForHdr(m))
+                GetValidatedChild(name)->Hide();
+        };
+        hide_for_hdr("OutputSimple", config::RenderMethod::kSimple);
+        hide_for_hdr("OutputSDL", config::RenderMethod::kSDL);
+#ifndef NO_OGL
+        hide_for_hdr("OutputOpenGL", config::RenderMethod::kOpenGL);
+#endif
+#ifndef NO_VULKAN
+        hide_for_hdr("OutputVulkan", config::RenderMethod::kVulkan);
+#endif
+#if defined(__WXMSW__) && !defined(NO_D3D12)
+        hide_for_hdr("OutputDirect3D12", config::RenderMethod::kDirect3d12);
+#endif
+#if defined(__WXMSW__) && !defined(NO_D3D)
+        hide_for_hdr("OutputDirect3D", config::RenderMethod::kDirect3d);
+#endif
+#if defined(__WXMAC__)
+        hide_for_hdr("OutputQuartz2D", config::RenderMethod::kQuartz2d);
+#ifndef NO_METAL
+        hide_for_hdr("OutputMetal", config::RenderMethod::kMetal);
+#endif
+#endif
+    }
+
     sdlrenderer_label_ = GetValidatedChild<wxControl>("SDLRendererLab");
     sdlrenderer_selector_ = GetValidatedChild<wxChoice>("SDLRenderer");
     sdlrenderer_selector_->SetValidator(SDLDevicesValidator());
@@ -579,6 +610,68 @@ void DisplayConfig::InitBasicTab() {
 
     interframe_selector_ = GetValidatedChild<wxChoice>("IFB");
     interframe_selector_->SetValidator(InterframeValidator());
+
+    // HDR / deep-color controls. HDR is for the HDR-capable platforms; X11
+    // (Linux/BSD) gets the 10-bit deep-color SDR option instead.
+    wxCheckBox*   hdr_check    = GetValidatedChild<wxCheckBox>("HDR");
+    wxStaticText* hdr_warning  = GetValidatedChild<wxStaticText>("HDRNoEffectWarning");
+    wxCheckBox*   deep_check   = GetValidatedChild<wxCheckBox>("DeepColor");
+    wxStaticText* deep_warning = GetValidatedChild<wxStaticText>("DeepColorNoEffectWarning");
+
+    bool is_x11 = false;
+#ifdef __WXGTK__
+    is_x11 = !IsWayland();
+#endif
+
+    if (is_x11) {
+        // X11 has no HDR at all -- hide the HDR checkbox and warning entirely,
+        // and offer 10-bit deep color instead (same auto/revert mechanism as
+        // HDR: forced off + disabled + always-visible warning when a 10-bit
+        // visual can't actually be obtained).
+        hdr_check->Hide();
+        hdr_warning->Hide();
+
+        deep_check->SetValidator(widgets::OptionBoolValidator(config::OptionID::kDispDeepColor));
+        GameArea* ga = wxGetApp().frame ? wxGetApp().frame->GetPanel() : nullptr;
+        const bool deep_avail =
+            ga ? ga->DeepColorEffectivelyAvailable() : hdr::DeepColor10Available();
+        if (deep_avail) {
+            deep_warning->Hide();
+        } else {
+            deep_check->SetValue(false);
+            deep_check->Enable(false);
+            deep_warning->Show(true);  // always visible when unavailable
+        }
+    } else {
+        // HDR-capable platforms: deep color is X11-only, so hide it here.
+        deep_check->Hide();
+        deep_warning->Hide();
+
+        hdr_check->SetValidator(widgets::OptionBoolValidator(config::OptionID::kDispHDR));
+        GameArea* ga = wxGetApp().frame ? wxGetApp().frame->GetPanel() : nullptr;
+        const bool hdr_avail = ga ? ga->HdrEffectivelyAvailable() : hdr::HdrAvailable();
+        if (hdr_avail) {
+            hdr_warning->Hide();
+            // While the profile is in auto mode, toggling HDR retargets it
+            // (Rec2020 for HDR, sRGB for SDR). Keep the profile radio in sync so
+            // the value written on OK matches -- SetValue() doesn't fire the
+            // radio event, so this doesn't clear auto mode.
+            hdr_check->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent& ev) {
+                if (OPTION(kDispColorCorrectionAuto)) {
+                    const char* name = ev.IsChecked() ? "ColorProfileRec2020"
+                                                       : "ColorProfileSRGB";
+                    if (auto* rb = wxDynamicCast(GetValidatedChild(name), wxRadioButton))
+                        rb->SetValue(true);
+                }
+                ev.Skip();
+            });
+        } else {
+            // Force off and disable, with the warning always visible.
+            hdr_check->SetValue(false);
+            hdr_check->Enable(false);
+            hdr_warning->Show(true);
+        }
+    }
 }
 
 void DisplayConfig::InitBitDepthTab() {
@@ -614,6 +707,16 @@ void DisplayConfig::InitColorCorrectionTab() {
             wxLogError(_("Invalid color correction profile"));
     }
 
+    // An explicit pick takes the profile out of auto mode (where it otherwise
+    // follows HDR: sRGB for SDR, Rec2020 for HDR).
+    auto clear_auto = [](wxCommandEvent& ev) {
+        OPTION(kDispColorCorrectionAuto) = false;
+        ev.Skip();
+    };
+    color_profile_srgb->Bind(wxEVT_RADIOBUTTON, clear_auto);
+    color_profile_dci->Bind(wxEVT_RADIOBUTTON, clear_auto);
+    color_profile_rec2020->Bind(wxEVT_RADIOBUTTON, clear_auto);
+
     wxSlider* gba_darken_slider = GetValidatedChild<wxSlider>("GBADarken");
     gba_darken_slider->SetValidator(widgets::OptionUnsignedValidator(config::OptionID::kGBADarken));
     gba_darken_slider->SetToolTip(wxString::Format("%d", gba_darken_slider->GetValue()));
@@ -625,6 +728,19 @@ void DisplayConfig::InitColorCorrectionTab() {
     gbc_lighten_slider->SetToolTip(wxString::Format("%d", gbc_lighten_slider->GetValue()));
     gbc_lighten_slider->Bind(wxEVT_SLIDER, std::bind(UpdateSliderTooltip, gbc_lighten_slider, std::placeholders::_1));
     gbc_lighten_slider->Bind(wxEVT_ENTER_WINDOW, std::bind(UpdateSliderTooltipOnHover, gbc_lighten_slider, std::placeholders::_1));
+
+    // HDR brightness sliders (the HDR enable checkbox lives on the Basic tab).
+    for (const auto& entry : {
+             std::make_pair("HDRReferenceWhite", config::OptionID::kDispHDRReferenceWhite),
+             std::make_pair("HDRPeakBrightness", config::OptionID::kDispHDRPeakBrightness),
+             std::make_pair("HDRHighlightKnee",  config::OptionID::kDispHDRHighlightKnee),
+         }) {
+        wxSlider* slider = GetValidatedChild<wxSlider>(entry.first);
+        slider->SetValidator(widgets::OptionUnsignedValidator(entry.second));
+        slider->SetToolTip(wxString::Format("%d", slider->GetValue()));
+        slider->Bind(wxEVT_SLIDER, std::bind(UpdateSliderTooltip, slider, std::placeholders::_1));
+        slider->Bind(wxEVT_ENTER_WINDOW, std::bind(UpdateSliderTooltipOnHover, slider, std::placeholders::_1));
+    }
 }
 
 void DisplayConfig::InitSpeedTab() {
@@ -868,14 +984,31 @@ void DisplayConfig::FillRendererList(wxCommandEvent& event) {
     sdlrenderer_selector_->Append("default", new wxStringClientData("default"));
     sdlrenderer_selector_->SetSelection(0);
 
+    // When HDR is on, only the HDR-capable SDL3 render backends can present it;
+    // hide the legacy (SDL2-era) drivers that can only do SDR.
+    const bool sdl_hdr_only =
+#ifdef ENABLE_SDL3
+        hdr::HdrAvailable() && OPTION(kDispHDR);
+#else
+        false;
+#endif
+    auto sdl_driver_is_hdr_capable = [](const wxString& name) {
+        return name == "direct3d11" || name == "direct3d12" ||
+               name == "vulkan" || name == "metal" || name == "gpu";
+    };
+
     for (int i = 0; i < num_drivers; i++) {
 #ifdef ENABLE_SDL3
+        if (sdl_hdr_only && !sdl_driver_is_hdr_capable(wxString(SDL_GetRenderDriver(i))))
+            continue;
+
         sdlrenderer_selector_->Append(SDL_GetRenderDriver(i), new wxStringClientData(SDL_GetRenderDriver(i)));
 
         if (OPTION(kSDLRenderer) == wxString(SDL_GetRenderDriver(i))) {
             sdlrenderer_selector_->SetSelection(i+1);
         }
 #else
+        (void)sdl_hdr_only; (void)sdl_driver_is_hdr_capable;
         SDL_GetRenderDriverInfo(i, &render_info);
 
         sdlrenderer_selector_->Append(render_info.name, new wxStringClientData(render_info.name));

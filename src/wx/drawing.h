@@ -40,6 +40,15 @@ protected:
     void OnSize(wxSizeEvent& ev) override;
     void AdjustViewport();
     void RefreshGL();
+    bool SupportsHdr() const override;
+    hdr::Encoding PreferredHdrEncoding() const override { return hdr::Encoding::kPQ10; }
+    bool DeepColorActive() const override { return gl_deep_color_; }
+    // True if the EGL display exposes EGL_EXT_gl_colorspace_bt2020_pq, i.e. we
+    // can actually create the BT.2020 PQ surface HDR presentation needs.
+    bool HdrEglColorspaceAvailable() const;
+    // Set up / tear down the BT.2020 PQ EGL surface on Wayland. No-ops elsewhere.
+    void SetupHdrSurface();
+    void DestroyHdrSurface();
 #ifndef wxGL_IMPLICIT_CONTEXT
     wxGLContext* ctx = NULL;
 #endif
@@ -47,6 +56,8 @@ protected:
     void DrawingPanelInit() override;
     GLuint texid, vlist;
     int texsize;
+    void* hdr_egl_surface_ = nullptr;  // EGLSurface (Wayland PQ); nullptr if none
+    bool  gl_deep_color_ = false;       // got a >=10-bit visual for deep color
 };
 #endif
 
@@ -65,12 +76,19 @@ protected:
     void EraseBackground(wxEraseEvent& ev) override;
     void OnSize(wxSizeEvent& ev) override;
     void DrawingPanelInit() override;
+#ifdef ENABLE_SDL3
+    // SDL3 can present HDR via a linear-scRGB renderer + float texture.
+    bool SupportsHdr() const override { return sdl_hdr_; }
+    hdr::Encoding PreferredHdrEncoding() const override { return hdr::Encoding::kScRGBFp16; }
+#endif
 
 private:
     SDL_Window *sdlwindow = NULL;
     SDL_Texture *texture = NULL;
     SDL_Renderer *renderer = NULL;
     wxString renderername = wxEmptyString;
+    bool sdl_hdr_ = false;            // HDR active on this SDL3 renderer
+    std::vector<uint8_t> sdl_hdr_buf_; // scRGB fp16 scratch for HDR upload
 
     DECLARE_EVENT_TABLE()
 };
@@ -122,10 +140,15 @@ protected:
     void DrawArea(wxWindowDC&);
     void DrawingPanelInit();
     void OnSize(wxSizeEvent& ev);
-    
+    bool SupportsHdr() const override { return hdr_swapchain_; }
+    hdr::Encoding PreferredHdrEncoding() const override { return hdr::Encoding::kPQ10; }
+
 private:
     void WaitForGPU();
     bool ResizeSwapChain();
+
+    bool        hdr_swapchain_ = false;                       // HDR10 PQ swapchain active
+    DXGI_FORMAT rt_format_      = DXGI_FORMAT_B8G8R8A8_UNORM;  // back-buffer / RTV format
 
     ComPtr<ID3D12Device>                device;
     ComPtr<ID3D12CommandQueue>          command_queue;
@@ -207,6 +230,12 @@ protected:
     void EraseBackground(wxEraseEvent& ev) override;
     void OnSize(wxSizeEvent& ev) override;
     void DrawingPanelInit() override;
+    // macOS EDR: available when the screen has HDR headroom and a float layer
+    // was created (set in CreateMetalView). Uses linear scRGB fp16 in P3.
+    bool SupportsHdr() const override { return metal_is_hdr_; }
+    hdr::Encoding PreferredHdrEncoding() const override { return hdr::Encoding::kScRGBFp16; }
+    bool HdrScRgbUsesP3() const override { return true; }
+    bool metal_is_hdr_ = false;
 
 #ifdef __OBJC__
 private:
@@ -235,6 +264,13 @@ class Quartz2DDrawingPanel : public BasicDrawingPanel {
 public:
     Quartz2DDrawingPanel(wxWindow* parent, int _width, int _height);
     virtual void DrawImage(wxWindowDC& dc, wxImage* im);
+
+protected:
+    // CoreGraphics can present EDR by drawing an extended-linear Display P3
+    // float image into an EDR-enabled layer.
+    bool SupportsHdr() const override { return hdr::HdrAvailable(); }
+    hdr::Encoding PreferredHdrEncoding() const override { return hdr::Encoding::kScRGBFp16; }
+    bool HdrScRgbUsesP3() const override { return true; }
 };
 #endif
 
@@ -267,7 +303,11 @@ protected:
     void DrawArea(wxWindowDC& dc) override;
     void DrawingPanelInit() override;
     void OnSize(wxSizeEvent& ev) override;
- 
+    // HDR is available when we obtained an HDR10 PQ swapchain (set in
+    // CreateSwapchain). Works on any platform whose surface advertises it.
+    bool SupportsHdr() const override { return swapchain_is_hdr_; }
+    hdr::Encoding PreferredHdrEncoding() const override { return hdr::Encoding::kPQ10; }
+
 private:
     // ── Instance / surface ───────────────────────────────────────────────────
     bool CreateInstance();
@@ -331,6 +371,7 @@ private:
  
     VkSwapchainKHR           swapchain_        = VK_NULL_HANDLE;
     VkFormat                 swapchain_format_ = VK_FORMAT_UNDEFINED;
+    bool                     swapchain_is_hdr_ = false;  // HDR10 PQ swapchain
     VkExtent2D               swapchain_extent_ = {};
     std::vector<VkImage>     swapchain_images_;
     std::vector<VkImageView> swapchain_views_;
@@ -372,6 +413,22 @@ private:
     bool     vsync_          = false;
     bool     have_wayland_surface_ = false;
     bool     have_xlib_surface_ = false;
+
+#if defined(__WXGTK__) && !defined(NO_WAYLAND)
+    // On Wayland the Vulkan swapchain cannot present to GTK's own wl_surface
+    // (GTK already drives it). We create a dedicated child wl_subsurface and
+    // present to that instead. These are owned by this panel.
+    struct wl_compositor*    wl_compositor_    = nullptr;
+    struct wl_subcompositor* wl_subcompositor_ = nullptr;
+    struct wl_surface*       wl_child_surface_ = nullptr;
+    struct wl_subsurface*    wl_subsurface_    = nullptr;
+    // Create the child surface/subsurface under `parent`; returns the child
+    // wl_surface to build the Vulkan surface on, or nullptr on failure.
+    struct wl_surface* CreateWaylandSubsurface(struct wl_display* dpy,
+                                               struct wl_surface* parent);
+    void DestroyWaylandSubsurface();
+    void PositionWaylandSubsurface();
+#endif
 
     // Shader SPIR-V (compiled inline via glslang or supplied pre-compiled).
     // Stored as static constexpr uint32_t arrays at the bottom of the .cpp.
